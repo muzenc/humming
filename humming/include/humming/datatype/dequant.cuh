@@ -61,7 +61,7 @@ CUDA_INLINE void repack_native_mxf8f6f4(const uint32_t *qb, uint32_t *res, uint3
 CUDA_INLINE uint32_t unpack_flat_int2x4_to_int8x4(uint32_t word, uint32_t perm_sel) {
   uint32_t byte = __byte_perm(word, 0u, perm_sel);
   uint32_t scattered = (byte & 0xFCu) * 0x00041040u + byte;
-  return (scattered & 0x02020202u) * 0x7Fu + (scattered & 0x01010101u);
+  return (lop3_and_xor(scattered, 0x03030303u, 0x82828282u) - 0x02020202u) ^ 0x80808080u;
 }
 
 
