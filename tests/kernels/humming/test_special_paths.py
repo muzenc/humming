@@ -522,13 +522,8 @@ def test_w2a8_flat_ldmatrix(
         input_scale_group_size=input_scale_group_size,
         has_zero_point=has_zero_point,
     )
-    expected_flat = (
-        80 <= current_device.sm_version < 90
-        and not current_device.is_ppu
-        and not has_zero_point
-        and is_cubin_patch_enabled()
-    )
-    assert config.use_ldmatrix_dequant is expected_flat
+    expected_flat = 80 <= current_device.sm_version < 90 and not current_device.is_ppu and not has_zero_point
+    assert config.use_ldmatrix_dequant is False
     assert config.use_flat_weight is expected_flat
 
     case = KernelTestCase(
@@ -576,10 +571,8 @@ def test_w2a8_flat_ldmatrix_hadamard(hadamard_block_size, input_scale_group_size
     layer.transform()
     assert layer.humming_config is not None
 
-    expected_flat = (
-        80 <= current_device.sm_version < 90 and not current_device.is_ppu and is_cubin_patch_enabled()
-    )
-    assert layer.humming_config.use_ldmatrix_dequant is expected_flat
+    expected_flat = 80 <= current_device.sm_version < 90 and not current_device.is_ppu
+    assert layer.humming_config.use_ldmatrix_dequant is False
     assert layer.humming_config.use_flat_weight is expected_flat
 
     for shape_m in W2A8_FLAT_SHAPE_MS:
@@ -615,8 +608,9 @@ def test_w2a8_cubin_patch_disabled_fallback(b_dtype, monkeypatch):
         weight_scale_group_size=128,
         has_zero_point=False,
     )
+    expected_flat = 80 <= current_device.sm_version < 90 and not current_device.is_ppu
     assert config.use_ldmatrix_dequant is False
-    assert config.use_flat_weight is False
+    assert config.use_flat_weight is expected_flat
 
     case = KernelTestCase(
         name=f"w2a8-patch-disabled-{b_dtype}",
@@ -679,7 +673,7 @@ def test_w2a8_w2a4_zero_copy_weight_sharing(b_dtype, weight_scale_group_size, ge
     assert layer_w2a4.humming_config is not None and layer_w2a8.humming_config is not None
     assert layer_w2a4.humming_config.use_ldmatrix_dequant is True
     assert layer_w2a4.humming_config.use_flat_weight is True
-    assert layer_w2a8.humming_config.use_ldmatrix_dequant is True
+    assert layer_w2a8.humming_config.use_ldmatrix_dequant is False
     assert layer_w2a8.humming_config.use_flat_weight is True
     assert torch.equal(layer_w2a4.weight, layer_w2a8.weight)
     assert torch.equal(layer_w2a4.weight_scale, layer_w2a8.weight_scale)

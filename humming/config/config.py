@@ -157,11 +157,9 @@ class LayerConfig(BaseHummingConfig):
         assert self.sm_version is not None
         has_int4_weight = self.a_dtype == dtypes.int8 and self.b_dtype in (dtypes.int4, dtypes.uint4)
         has_int2_weight = self.a_dtype == dtypes.int4 and self.b_dtype in (dtypes.int2, dtypes.uint2)
-        has_w2a8_weight = self.a_dtype == dtypes.int8 and self.b_dtype in (dtypes.int2, dtypes.uint2)
-        if self.has_zero_point or not (has_int4_weight or has_int2_weight or has_w2a8_weight):
+        if self.has_zero_point or not (has_int4_weight or has_int2_weight):
             return False
-        has_supported_sm = 80 <= self.sm_version < 90 if has_w2a8_weight else self.sm_version >= 75
-        if not has_supported_sm or current_device.is_ppu:
+        if self.sm_version < 75 or current_device.is_ppu:
             return False
         if is_cubin_patch_enabled():
             return True
@@ -198,7 +196,13 @@ class LayerConfig(BaseHummingConfig):
         if self.use_ldmatrix_dequant:
             return True
         has_same_width = self.a_dtype.num_bits == self.b_dtype.num_bits
-        return has_same_width and not self.is_umma_supported and not current_device.is_ppu
+        if has_same_width and not self.is_umma_supported and not current_device.is_ppu:
+            return True
+        assert self.sm_version is not None
+        has_flat_w2a8 = self.a_dtype == dtypes.int8 and self.b_dtype in (dtypes.int2, dtypes.uint2)
+        if not has_flat_w2a8 or self.has_zero_point or not (80 <= self.sm_version < 90):
+            return False
+        return not current_device.is_ppu
 
     @property
     def use_block_scaled_mma(self):

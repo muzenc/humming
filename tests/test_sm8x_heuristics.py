@@ -268,8 +268,8 @@ def test_w2a8_flat_ldmatrix_config_matrix(
         has_zero_point=has_zero_point,
     )
 
-    expected_flat = (80 <= sm_version < 90) and not is_ppu and not has_zero_point and not disable_patch
-    assert config.use_ldmatrix_dequant is expected_flat
+    expected_flat = (80 <= sm_version < 90) and not is_ppu and not has_zero_point
+    assert config.use_ldmatrix_dequant is False
     assert config.use_flat_weight is expected_flat
     assert config.use_raw_weight is False
     assert config.use_native_dequant is False
@@ -282,7 +282,7 @@ def test_w2a8_flat_ldmatrix_config_matrix(
     else:
         assert config.use_packed_k_layout is False
 
-    if expected_flat and weight_scale_group_size in (0, 64, 128):
+    if expected_flat and not disable_patch and weight_scale_group_size in (0, 64, 128):
         w2a4_config = LayerConfig(
             sm_version=sm_version,
             shape_n=1024,
@@ -358,7 +358,7 @@ def test_w2a8_sm8x_heuristics_legal_and_within_smem(
         weight_scale_group_size=weight_scale_group_size,
         input_scale_group_size=input_scale_group_size,
     )
-    assert layer_config.use_ldmatrix_dequant is True
+    assert layer_config.use_ldmatrix_dequant is False
     assert layer_config.use_flat_weight is True
 
     config = heuristics_cls.get_config(
@@ -368,7 +368,7 @@ def test_w2a8_sm8x_heuristics_legal_and_within_smem(
         gemm_type=gemm_type,
     )
     warp_shape = config["warp_shape"]
-    assert warp_shape[2] >= 64 and (warp_shape[2] // 32) % 2 == 0
+    assert warp_shape[2] == 32 or warp_shape[2] % 64 == 0
 
     smem_size = estimate_smem_size_layer(
         layer_config,

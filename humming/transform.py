@@ -447,7 +447,8 @@ def transform_humming_weight(
         a_dtype,
         dtypes.IntegerType(num_bits=a_dtype.num_bits, is_signed=False),
     )
-    if has_matching_integer_operands or use_ldmatrix_dequant:
+    has_signed_flat_weight = use_flat_weight and a_dtype.is_integer_type and b_dtype.is_integer_type
+    if has_matching_integer_operands or use_ldmatrix_dequant or has_signed_flat_weight:
         # Humming stores integer weights as offset-binary codes.
         if not packed:
             weight = ops.pack_weight(weight, b_dtype.num_bits)
@@ -460,7 +461,7 @@ def transform_humming_weight(
         packed = True
 
     if use_raw_weight or use_flat_weight or a_dtype.num_bits == b_dtype.num_bits:
-        if not use_ldmatrix_dequant and a_dtype.num_bits == 8 and b_dtype.num_bits < 8:
+        if not (use_ldmatrix_dequant or use_flat_weight) and a_dtype.num_bits == 8 and b_dtype.num_bits < 8:
             padded_shape_k = round_up(padded_shape_k, 128)
         if not packed:
             weight = ops.pack_weight(weight, b_dtype.num_bits)

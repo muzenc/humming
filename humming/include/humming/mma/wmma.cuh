@@ -48,21 +48,13 @@ public:
 
   CUDA_INLINE
   void transform_b(uint32_t buffer_id, uint32_t iter_id) {
-    if constexpr (Ctx::kUseTwoStepLdmatrixDequant) {
+    if constexpr (Ctx::kUseFlatInt2ToInt8Dequant) {
       static_assert(MmaShape::N == 8);
-      uint32_t lane_id = ctx.lane_id();
-      uint32_t src_lo = (lane_id & ~3u) | ((lane_id & 3u) >> 1);
-      uint32_t src_hi = src_lo | 2u;
-      uint32_t perm_sel = (lane_id & 1u) ? 0x7362u : 0x5140u;
+      uint32_t perm_sel = 0x4440u | (ctx.lane_id() & 3u);
       uint32_t *regs_b_cur = reinterpret_cast<uint32_t *>(regs_b[buffer_id]);
-      uint32_t *regs_b_odd = reinterpret_cast<uint32_t *>(regs_b[1]);
       PRAGMA_UNROLL
-      for (uint32_t n = 0; n < WarpShape::N / 8; ++n) {
-        uint32_t reg_s4 = regs_b_cur[n * 2];
-        if (buffer_id == 0) {
-          regs_b_odd[n * 2] = regs_b_cur[n * 2 + 1];
-        }
-        dequant_ldmatrix_s4_to_s8(reg_s4, regs_b_cur + n * 2, src_lo, src_hi, perm_sel);
+      for (uint32_t i = 0; i < WarpShape::N / 4; ++i) {
+        regs_b_cur[i] = unpack_flat_int2x4_to_int8x4(regs_b_cur[i], perm_sel);
       }
       return;
     } else if constexpr (Ctx::kUseLdmatrixDequant || (!kNativeMixed && std::is_same<ElementB, ElementQB>::value)) {
@@ -129,7 +121,8 @@ public:
 
   template <class T = uint32_t>
   CUDA_INLINE T *regs_qb_as_ptr(uint32_t buffer_id) {
-    if constexpr (Ctx::kUseLdmatrixDequant || (!kNativeMixed && std::is_same<ElementB, ElementQB>::value)) {
+    if constexpr (Ctx::kUseLdmatrixDequant || Ctx::kUseFlatInt2ToInt8Dequant ||
+                  (!kNativeMixed && std::is_same<ElementB, ElementQB>::value)) {
       return reinterpret_cast<T *>(regs_b[buffer_id]);
     } else {
       return reinterpret_cast<T *>(regs_qb[buffer_id]);
