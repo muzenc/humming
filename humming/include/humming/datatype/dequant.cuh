@@ -57,6 +57,23 @@ CUDA_INLINE void repack_native_mxf8f6f4(const uint32_t *qb, uint32_t *res, uint3
 }
 
 
+CUDA_INLINE uint32_t sign_extend_int4x4_to_int8x4(uint32_t packed) {
+  return (lop3_and_xor(packed, 0x0F0F0F0Fu, 0x88888888u) - 0x08080808u) ^ 0x80808080u;
+}
+
+
+// Repack one 8x32 signed INT4 fragment from ldmatrix_s2_s4 into an INT8 m16n8k32 B fragment.
+CUDA_INLINE void dequant_ldmatrix_s4_to_s8(
+    uint32_t reg_s4, uint32_t *regs_s8, uint32_t src_lo, uint32_t src_hi, uint32_t perm_sel) {
+  uint32_t v0 = __shfl_sync(0xffffffffu, reg_s4, src_lo);
+  uint32_t v1 = __shfl_sync(0xffffffffu, reg_s4, src_hi);
+  uint32_t p0 = __byte_perm(v0, v0 >> 4, perm_sel);
+  uint32_t p1 = __byte_perm(v1, v1 >> 4, perm_sel);
+  regs_s8[0] = sign_extend_int4x4_to_int8x4(p0);
+  regs_s8[1] = sign_extend_int4x4_to_int8x4(p1);
+}
+
+
 template <class SourceType, class TargetType, bool kHasZeroPoint, bool kIsFpZeroPoint, uint32_t kNumWarpShapeNSplits = 1>
 CUDA_INLINE void dequant_b3567(const uint32_t *qb, uint32_t *res, uint32_t j, uint32_t *zp_vals = nullptr) {
   static_assert(SourceType::kBits <= TargetType::kBits);

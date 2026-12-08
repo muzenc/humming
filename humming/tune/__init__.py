@@ -22,6 +22,7 @@ from humming.tune.sm90_h20 import Sm90H20Heuristics
 from humming.tune.sm100 import Sm100Heuristics
 from humming.tune.sm120 import Sm120Heuristics
 from humming.tune.sm121 import Sm121Heuristics
+from humming.utils.cubin import is_cubin_patch_enabled
 
 heuristics_map: dict[int, type[DeviceHeuristics]] = {
     75: Sm75Heuristics,
@@ -114,6 +115,7 @@ def _get_heuristics_config(
     gemm_type: str | GemmType | None = "dense",
     device_index: int = 0,
     is_heuristic_test: bool = False,
+    cubin_patch_enabled: bool = True,
 ):
     if gemm_type is None:
         if layer_config.num_experts:
@@ -183,4 +185,5 @@ def get_heuristics_config(
             gemm_type,
             device_index,
             is_heuristic_test,
+            is_cubin_patch_enabled(),
         )

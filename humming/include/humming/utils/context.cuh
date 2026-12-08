@@ -101,6 +101,9 @@ struct KernelContext : LayerConfig_, ComputeConfig_, TuningConfig_ {
 
   static constexpr uint32_t kPartMmaShapeK = 256 / ElementA::kBits;
   static constexpr uint32_t kWarpIters = kUseWgmmaSsKBatch ? 1 : (kUsePackedKLayout ? (WarpShape::N / 16) : (WarpShape::K / kPartMmaShapeK));
+  static constexpr bool kUseTwoStepLdmatrixDequant =
+      LayerConfig::kUseLdmatrixDequant && ElementA::kBits == 8 && ElementQB::kBits == 2;
+  static_assert(!kUseTwoStepLdmatrixDequant || (kUseWmma && kWarpIters % 2 == 0));
 
   // With a single fragment, next-stage prefetch aliases the current scale buffer.
   // Group AS and non-fused BS must survive until accumulator promotion has finished.

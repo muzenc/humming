@@ -23,6 +23,7 @@ def _mock_rtx3080_device(monkeypatch):
     }
     monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 68))
     monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 86))
+    monkeypatch.setattr(DeviceInfo, "is_ppu", property(lambda self: False))
     monkeypatch.setattr(DeviceInfo, "memory_bandwidth_gbps", property(lambda self: 760.0))
     monkeypatch.setattr(DeviceInfo, "tensorcore_tops", property(lambda self: tensorcore_tops))
 
@@ -234,3 +235,165 @@ def test_sm8x_dense_evicts_weights_when_one_m_block(
 
     assert config["evict_weights_first"] == should_evict
     assert (shape_m <= config["block_shape"][0]) == should_evict
+
+
+@pytest.mark.parametrize("sm_version", [75, 80, 86, 87, 89, 90, 100, 120])
+@pytest.mark.parametrize("b_dtype", [dtypes.int2, dtypes.uint2], ids=str)
+@pytest.mark.parametrize("has_zero_point", [False, True])
+@pytest.mark.parametrize("weight_scale_group_size", [0, 32, 64, 128])
+@pytest.mark.parametrize("disable_patch", [False, True])
+@pytest.mark.parametrize("is_ppu", [False, True])
+def test_w2a8_flat_ldmatrix_config_matrix(
+    monkeypatch,
+    sm_version,
+    b_dtype,
+    has_zero_point,
+    weight_scale_group_size,
+    disable_patch,
+    is_ppu,
+):
+    monkeypatch.setattr(DeviceInfo, "is_ppu", property(lambda self: is_ppu))
+    monkeypatch.setattr("humming.config.config._cuda_compiler_version", lambda _: (12, 8))
+    monkeypatch.setenv("HUMMING_DISABLE_PATCH_CUBIN", "1" if disable_patch else "0")
+
+    config = LayerConfig(
+        sm_version=sm_version,
+        shape_n=1024,
+        shape_k=1024,
+        a_dtype=dtypes.int8,
+        b_dtype=b_dtype,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=weight_scale_group_size,
+        has_zero_point=has_zero_point,
+    )
+
+    expected_flat = (80 <= sm_version < 90) and not is_ppu and not has_zero_point and not disable_patch
+    assert config.use_ldmatrix_dequant is expected_flat
+    assert config.use_flat_weight is expected_flat
+    assert config.use_raw_weight is False
+    assert config.use_native_dequant is False
+    assert config.should_apply_bs_on_c == (is_ppu or weight_scale_group_size == 0)
+    assert config.weight_shape_n == 1024
+    assert config.weight_shape_k == 1024
+
+    if sm_version == 90 and weight_scale_group_size == 128:
+        assert config.use_packed_k_layout is True
+    else:
+        assert config.use_packed_k_layout is False
+
+    if expected_flat and weight_scale_group_size in (0, 64, 128):
+        w2a4_config = LayerConfig(
+            sm_version=sm_version,
+            shape_n=1024,
+            shape_k=1024,
+            a_dtype=dtypes.int4,
+            b_dtype=b_dtype,
+            c_dtype=dtypes.bfloat16,
+            bs_dtype=dtypes.bfloat16,
+            weight_scale_group_size=weight_scale_group_size,
+            has_zero_point=False,
+        )
+        assert w2a4_config.use_ldmatrix_dequant is True
+        assert w2a4_config.use_flat_weight is True
+        assert w2a4_config.weight_shape_n == config.weight_shape_n
+        assert w2a4_config.weight_shape_k == config.weight_shape_k
+        assert w2a4_config.should_apply_bs_on_c == config.should_apply_bs_on_c
+        assert w2a4_config.use_int_weight_scale == config.use_int_weight_scale
+
+
+@pytest.mark.parametrize(
+    "heuristics_cls,sm_version,sm_count,mem_bw,int8_tops",
+    [
+        (Sm80Heuristics, 80, 108, 2039.0, 624.0),
+        (Sm86Heuristics, 86, 68, 760.0, 244.4),
+        (Sm89Heuristics, 89, 58, 300.0, 485.0),
+    ],
+)
+@pytest.mark.parametrize(
+    "gemm_type",
+    [GemmType.DENSE, GemmType.INDEXED, GemmType.GROUPED_CONTIGUOUS, GemmType.GROUPED_MASKED],
+)
+@pytest.mark.parametrize(
+    "weight_scale_group_size,input_scale_group_size",
+    [(0, 0), (32, 0), (64, 0), (128, 0), (0, 128), (128, 128)],
+)
+@pytest.mark.parametrize("shape_m", [1, 16, 64, 128, 1024])
+@pytest.mark.parametrize("use_batch_invariant", [False, True])
+def test_w2a8_sm8x_heuristics_legal_and_within_smem(
+    monkeypatch,
+    heuristics_cls,
+    sm_version,
+    sm_count,
+    mem_bw,
+    int8_tops,
+    gemm_type,
+    weight_scale_group_size,
+    input_scale_group_size,
+    shape_m,
+    use_batch_invariant,
+):
+    tensorcore_tops = {
+        "float16": int8_tops / 2,
+        "bfloat16": int8_tops / 2,
+        "int8": int8_tops,
+        "int4": int8_tops * 2,
+    }
+    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: sm_count))
+    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: sm_version))
+    monkeypatch.setattr(DeviceInfo, "is_ppu", property(lambda self: False))
+    monkeypatch.setattr(DeviceInfo, "memory_bandwidth_gbps", property(lambda self: mem_bw))
+    monkeypatch.setattr(DeviceInfo, "tensorcore_tops", property(lambda self: tensorcore_tops))
+    monkeypatch.setenv("HUMMING_DISABLE_PATCH_CUBIN", "0")
+
+    layer_config = LayerConfig(
+        sm_version=sm_version,
+        shape_n=4096,
+        shape_k=4096,
+        num_experts=0 if gemm_type == GemmType.DENSE else 8,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.int2,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=weight_scale_group_size,
+        input_scale_group_size=input_scale_group_size,
+    )
+    assert layer_config.use_ldmatrix_dequant is True
+    assert layer_config.use_flat_weight is True
+
+    config = heuristics_cls.get_config(
+        layer_config,
+        shape_m=shape_m,
+        use_batch_invariant=use_batch_invariant,
+        gemm_type=gemm_type,
+    )
+    warp_shape = config["warp_shape"]
+    assert warp_shape[2] >= 64 and (warp_shape[2] // 32) % 2 == 0
+
+    smem_size = estimate_smem_size_layer(
+        layer_config,
+        config["block_shape"],
+        gemm_type,
+        config["num_stages"],
+        warp_shape=warp_shape,
+        output_chunk_rows=config.get("output_chunk_rows", 0),
+    )
+    assert smem_size * config["num_ctas_per_sm"] <= heuristics_cls.max_smem_size
+
+    device = DeviceProfile(
+        name=f"SM{sm_version}",
+        sm_version=sm_version,
+        num_sms=sm_count,
+        max_smem_size=heuristics_cls.max_smem_size,
+    )
+    problem = TuningProblem(
+        layer_config=layer_config,
+        shape_m=shape_m,
+        gemm_type=gemm_type,
+        device=device,
+        use_batch_invariant=use_batch_invariant,
+    )
+    schedule_fields = ("block_shape", "warp_shape", "use_stream_k", "num_stages", "num_ctas_per_sm")
+    candidate = ScheduleCandidate.from_config("w2a8", {name: config[name] for name in schedule_fields})
+    analysis = analyze_candidate(problem, candidate)
+    assert analysis.legal, analysis.rejection_reasons

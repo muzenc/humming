@@ -124,11 +124,15 @@ public:
 
   CUDA_INLINE
   void load_dequant(uint32_t stage_id, uint32_t *regs_ptr, uint32_t iter_id) {
+    if constexpr (Ctx::kUseTwoStepLdmatrixDequant) {
+      if (iter_id % 2 != 0) return;
+    }
     constexpr uint32_t kSwizzleInt4s = MIN(8u, BlockShape::K * ElementQB::kBits / 128);
     constexpr uint32_t kRowsPerLoad = Ctx::kUseWgmma ? 16 : 8;
     const uint32_t smem_base = ctx.smem_stage_b_addr(stage_id);
     uint32_t lane_id = ctx.lane_id();
-    uint32_t col = ctx.k_warp_offset() * ElementQB::kBits / 128 + iter_id;
+    uint32_t k_iter = Ctx::kUseTwoStepLdmatrixDequant ? (iter_id / 2) : iter_id;
+    uint32_t col = ctx.k_warp_offset() * ElementQB::kBits / 128 + k_iter;
     uint32_t half = lane_id / kRowsPerLoad % 2;
     PRAGMA_UNROLL
     for (uint32_t n = 0; n < WarpShape::N / kRowsPerLoad; ++n) {

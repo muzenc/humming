@@ -154,10 +154,14 @@ class LayerConfig(BaseHummingConfig):
 
     @property
     def use_ldmatrix_dequant(self):
+        assert self.sm_version is not None
         has_int4_weight = self.a_dtype == dtypes.int8 and self.b_dtype in (dtypes.int4, dtypes.uint4)
         has_int2_weight = self.a_dtype == dtypes.int4 and self.b_dtype in (dtypes.int2, dtypes.uint2)
-        has_supported_device = self.sm_version >= 75 and not current_device.is_ppu
-        if not has_supported_device or self.has_zero_point or not (has_int4_weight or has_int2_weight):
+        has_w2a8_weight = self.a_dtype == dtypes.int8 and self.b_dtype in (dtypes.int2, dtypes.uint2)
+        if self.has_zero_point or not (has_int4_weight or has_int2_weight or has_w2a8_weight):
+            return False
+        has_supported_sm = 80 <= self.sm_version < 90 if has_w2a8_weight else self.sm_version >= 75
+        if not has_supported_sm or current_device.is_ppu:
             return False
         if is_cubin_patch_enabled():
             return True

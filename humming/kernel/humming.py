@@ -33,6 +33,7 @@ from humming.device import current_device, get_device_index
 from humming.jit.compiler import PCH_STOP_MARKER
 from humming.jit.runtime import KernelRuntime
 from humming.tune import get_heuristics_config
+from humming.utils.cubin import is_cubin_patch_enabled
 from humming.utils.smem import estimate_smem_size_config
 
 CODE_TEMPLATE = jinja2.Template(
@@ -778,7 +779,13 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         layer_config_str = cls._prepare_config_str(layer_config)
         compute_config_str = cls._prepare_config_str(compute_config)
         tuning_config_str = cls._prepare_config_str(tuning_config)
-        cache_key = (layer_config_str, compute_config_str, tuning_config_str, device_index)
+        cache_key = (
+            layer_config_str,
+            compute_config_str,
+            tuning_config_str,
+            device_index,
+            is_cubin_patch_enabled(),
+        )
         with cls._cache_lock:
             cached = cls._str2kernel_cache.get(cache_key)
         if cached is not None:

@@ -11,7 +11,7 @@ from humming import dtypes
 from humming.device import current_device
 from humming.jit.compiler import NVCCCompiler, NVRTCCompiler
 from humming.utils.cpu import get_parallel_build_workers
-from humming.utils.cubin import get_cubin_kernel_names
+from humming.utils.cubin import get_cubin_kernel_names, is_cubin_patch_enabled
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -30,7 +30,7 @@ class KernelRuntime:
 
         args_items = tuple(get_value(x) for x in args)
         kwargs_items = tuple((key, get_value(kwargs[key])) for key in sorted(kwargs.keys()))
-        signature = (cls.__name__, current_device.index, args_items + kwargs_items)
+        signature = (cls.__name__, current_device.index, is_cubin_patch_enabled(), args_items + kwargs_items)
 
         with cls._instances_lock:
             existing = cls._instances.get(signature)

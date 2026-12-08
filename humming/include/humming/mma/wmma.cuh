@@ -48,7 +48,24 @@ public:
 
   CUDA_INLINE
   void transform_b(uint32_t buffer_id, uint32_t iter_id) {
-    if constexpr (Ctx::kUseLdmatrixDequant || (!kNativeMixed && std::is_same<ElementB, ElementQB>::value)) {
+    if constexpr (Ctx::kUseTwoStepLdmatrixDequant) {
+      static_assert(MmaShape::N == 8);
+      uint32_t lane_id = ctx.lane_id();
+      uint32_t src_lo = (lane_id & ~3u) | ((lane_id & 3u) >> 1);
+      uint32_t src_hi = src_lo | 2u;
+      uint32_t perm_sel = (lane_id & 1u) ? 0x7362u : 0x5140u;
+      uint32_t *regs_b_cur = reinterpret_cast<uint32_t *>(regs_b[buffer_id]);
+      uint32_t *regs_b_odd = reinterpret_cast<uint32_t *>(regs_b[1]);
+      PRAGMA_UNROLL
+      for (uint32_t n = 0; n < WarpShape::N / 8; ++n) {
+        uint32_t reg_s4 = regs_b_cur[n * 2];
+        if (buffer_id == 0) {
+          regs_b_odd[n * 2] = regs_b_cur[n * 2 + 1];
+        }
+        dequant_ldmatrix_s4_to_s8(reg_s4, regs_b_cur + n * 2, src_lo, src_hi, perm_sel);
+      }
+      return;
+    } else if constexpr (Ctx::kUseLdmatrixDequant || (!kNativeMixed && std::is_same<ElementB, ElementQB>::value)) {
       return;
     } else if constexpr (kNativeMixed) {
       PRAGMA_UNROLL

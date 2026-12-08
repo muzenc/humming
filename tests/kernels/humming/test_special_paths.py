@@ -1,3 +1,5 @@
+import dataclasses
+
 import pytest
 import torch
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -6,14 +8,22 @@ from humming import dtypes
 from humming.config import ComputeConfig, GemmType, LayerConfig, MmaType, WeightScale2Type
 from humming.config.mma import get_default_mma_type
 from humming.device import current_device
-from humming.forward import humming_forward
+from humming.forward import humming_forward, may_process_input
+from humming.layer import HummingLayer
+from humming.schema import HummingWeightSchema
 from humming.testing import (
     KernelTestCase,
     KernelTestRunner,
     assert_kernel_test_shape_coverage,
     skip_if_unsupported,
 )
-from humming.testing.data import generate_random_tensor
+from humming.testing.data import (
+    generate_moe_tensors,
+    generate_random_tensor,
+    generate_random_topk_ids,
+)
+from humming.utils.cubin import is_cubin_patch_enabled
+from humming.utils.math import ceil_div
 
 SHAPE_N = 1024
 SHAPE_K = 1024
@@ -440,3 +450,294 @@ def test_tree_k_partial_reduction(monkeypatch):
     )
     results = KernelTestRunner(case).run((16,))
     assert_kernel_test_shape_coverage(results, (16,))
+
+
+W2A8_FLAT_SHAPE_MS = (1, 16, 64, 128, 1024)
+
+W2A8_FLAT_CASE_SPECS = (
+    ("dense-int2-gs0-as0", GemmType.DENSE, dtypes.int2, 0, 0, False),
+    ("dense-uint2-gs32-as0", GemmType.DENSE, dtypes.uint2, 32, 0, False),
+    ("dense-int2-gs64-as0", GemmType.DENSE, dtypes.int2, 64, 0, False),
+    ("dense-uint2-gs128-as0", GemmType.DENSE, dtypes.uint2, 128, 0, False),
+    ("dense-int2-gs128-as128", GemmType.DENSE, dtypes.int2, 128, 128, False),
+    ("dense-uint2-gs0-as128", GemmType.DENSE, dtypes.uint2, 0, 128, False),
+    ("dense-uint2-gs128-zp", GemmType.DENSE, dtypes.uint2, 128, 0, True),
+    ("indexed-int2-gs128-as0", GemmType.INDEXED, dtypes.int2, 128, 0, False),
+    ("indexed-uint2-gs0-as0", GemmType.INDEXED, dtypes.uint2, 0, 0, False),
+    ("grouped-contiguous-uint2-gs32-as0", GemmType.GROUPED_CONTIGUOUS, dtypes.uint2, 32, 0, False),
+    ("grouped-contiguous-uint2-gs64-as0", GemmType.GROUPED_CONTIGUOUS, dtypes.uint2, 64, 0, False),
+    ("grouped-masked-int2-gs128-as128", GemmType.GROUPED_MASKED, dtypes.int2, 128, 128, False),
+)
+
+
+def _dequant_int8_inputs(
+    config: LayerConfig,
+    inputs: torch.Tensor,
+    hadamard_block_size: int = 0,
+) -> torch.Tensor:
+    shape_k = config.shape_k - config.pad_shape_k
+    q_inputs, group_scale, token_scale = may_process_input(
+        config,
+        inputs,
+        hadamard_block_size=hadamard_block_size or None,
+    )
+    if group_scale is not None:
+        assert config.as_dtype is not None
+        scale_ref = group_scale.view(dtypes.torch_dtype_map[config.as_dtype])
+        scale_ref = scale_ref[:, : ceil_div(shape_k, config.input_scale_group_size)].float()
+        if token_scale is not None:
+            scale_ref = scale_ref * token_scale.float().reshape(-1, 1)
+        group_size = config.input_scale_group_size
+    else:
+        assert token_scale is not None
+        scale_ref = token_scale.float().reshape(-1, 1)
+        group_size = shape_k
+    return q_inputs.float() * scale_ref.repeat_interleave(group_size, 1)[:, :shape_k]
+
+
+@pytest.mark.parametrize(
+    "name,gemm_type,b_dtype,weight_scale_group_size,input_scale_group_size,has_zero_point",
+    W2A8_FLAT_CASE_SPECS,
+    ids=[spec[0] for spec in W2A8_FLAT_CASE_SPECS],
+)
+def test_w2a8_flat_ldmatrix(
+    name,
+    gemm_type,
+    b_dtype,
+    weight_scale_group_size,
+    input_scale_group_size,
+    has_zero_point,
+):
+    skip_if_unsupported(a_dtype=dtypes.int8)
+    c_dtype = dtypes.bfloat16 if current_device.sm_major >= 8 else dtypes.float16
+    config = LayerConfig(
+        shape_n=SHAPE_N,
+        shape_k=SHAPE_K,
+        num_experts=0 if gemm_type == GemmType.DENSE else 8,
+        a_dtype=dtypes.int8,
+        b_dtype=b_dtype,
+        c_dtype=c_dtype,
+        bs_dtype=c_dtype,
+        weight_scale_group_size=weight_scale_group_size,
+        input_scale_group_size=input_scale_group_size,
+        has_zero_point=has_zero_point,
+    )
+    expected_flat = (
+        80 <= current_device.sm_version < 90
+        and not current_device.is_ppu
+        and not has_zero_point
+        and is_cubin_patch_enabled()
+    )
+    assert config.use_ldmatrix_dequant is expected_flat
+    assert config.use_flat_weight is expected_flat
+
+    case = KernelTestCase(
+        name=f"w2a8-{name}",
+        layer_config=config,
+        compute_config=ComputeConfig(gemm_type=gemm_type),
+        top_k=1 if gemm_type == GemmType.DENSE else 2,
+        seed=2026,
+    )
+    results = KernelTestRunner(case).run(W2A8_FLAT_SHAPE_MS)
+    assert_kernel_test_shape_coverage(results, W2A8_FLAT_SHAPE_MS)
+
+
+@pytest.mark.parametrize("hadamard_block_size", (0, 128))
+@pytest.mark.parametrize("input_scale_group_size", (0, 128))
+def test_w2a8_flat_ldmatrix_hadamard(hadamard_block_size, input_scale_group_size):
+    skip_if_unsupported(a_dtype=dtypes.int8)
+    c_dtype = dtypes.bfloat16 if current_device.sm_major >= 8 else dtypes.float16
+    torch_dtype = dtypes.torch_dtype_map[c_dtype]
+
+    torch.manual_seed(2026)
+    weight_orig = generate_random_tensor(
+        (SHAPE_N, SHAPE_K),
+        dtype=torch_dtype,
+        group_size=128,
+        device="cuda",
+    )
+    weight_schema = HummingWeightSchema(
+        b_dtype=dtypes.int2,
+        bs_dtype=c_dtype,
+        weight_scale_group_size=128,
+        hadamard_block_size=hadamard_block_size,
+    )
+    raw_tensors = HummingWeightSchema.quant_tensor(weight_orig, weight_schema, torch_dtype)
+    weight_rot_ref = dataclasses.replace(weight_schema, hadamard_block_size=0).dequant_tensors(raw_tensors)
+
+    layer = HummingLayer(
+        shape_n=SHAPE_N,
+        shape_k=SHAPE_K,
+        weight_config=dataclasses.replace(weight_schema),
+        input_config={"dtype": "int8", "group_size": input_scale_group_size},
+        torch_dtype=torch_dtype,
+    ).to("cuda")
+    layer.load_from_tensors(raw_tensors)
+    layer.transform()
+    assert layer.humming_config is not None
+
+    expected_flat = (
+        80 <= current_device.sm_version < 90 and not current_device.is_ppu and is_cubin_patch_enabled()
+    )
+    assert layer.humming_config.use_ldmatrix_dequant is expected_flat
+    assert layer.humming_config.use_flat_weight is expected_flat
+
+    for shape_m in W2A8_FLAT_SHAPE_MS:
+        torch.manual_seed(2026 + shape_m)
+        inputs = generate_random_tensor(
+            (shape_m, SHAPE_K),
+            dtype=torch_dtype,
+            group_size=input_scale_group_size,
+            device="cuda",
+        )
+        inputs_ref = _dequant_int8_inputs(layer.humming_config, inputs, hadamard_block_size)
+        expected = (inputs_ref @ weight_rot_ref.T).to(torch_dtype)
+        outputs = layer(
+            inputs,
+            hadamard_block_size=hadamard_block_size or None,
+            compute_config={"gemm_type": GemmType.DENSE.value},
+        )
+        torch.testing.assert_close(outputs, expected, rtol=0.01, atol=0.05)
+
+
+@pytest.mark.parametrize("b_dtype", (dtypes.int2, dtypes.uint2), ids=str)
+def test_w2a8_cubin_patch_disabled_fallback(b_dtype, monkeypatch):
+    skip_if_unsupported(a_dtype=dtypes.int8)
+    monkeypatch.setenv("HUMMING_DISABLE_PATCH_CUBIN", "1")
+    c_dtype = dtypes.bfloat16 if current_device.sm_major >= 8 else dtypes.float16
+    config = LayerConfig(
+        shape_n=SHAPE_N,
+        shape_k=SHAPE_K,
+        a_dtype=dtypes.int8,
+        b_dtype=b_dtype,
+        c_dtype=c_dtype,
+        bs_dtype=c_dtype,
+        weight_scale_group_size=128,
+        has_zero_point=False,
+    )
+    assert config.use_ldmatrix_dequant is False
+    assert config.use_flat_weight is False
+
+    case = KernelTestCase(
+        name=f"w2a8-patch-disabled-{b_dtype}",
+        layer_config=config,
+        compute_config=ComputeConfig(gemm_type=GemmType.DENSE),
+        seed=2026,
+    )
+    results = KernelTestRunner(case).run(W2A8_FLAT_SHAPE_MS)
+    assert_kernel_test_shape_coverage(results, W2A8_FLAT_SHAPE_MS)
+
+
+@pytest.mark.parametrize("b_dtype", (dtypes.int2, dtypes.uint2), ids=str)
+@pytest.mark.parametrize("weight_scale_group_size", (0, 64, 128))
+@pytest.mark.parametrize("gemm_type", (GemmType.DENSE, GemmType.GROUPED_CONTIGUOUS))
+def test_w2a8_w2a4_zero_copy_weight_sharing(b_dtype, weight_scale_group_size, gemm_type):
+    skip_if_unsupported(a_dtype=dtypes.int8)
+    skip_if_unsupported(a_dtype=dtypes.int4)
+    if not (80 <= current_device.sm_version < 90) or current_device.is_ppu or not is_cubin_patch_enabled():
+        pytest.skip("W2A8/W2A4 zero-copy flat weight sharing requires SM80-SM89 with cubin patching enabled")
+
+    torch.manual_seed(2026)
+    num_experts = 0 if gemm_type == GemmType.DENSE else 8
+    weight_shape = (SHAPE_N, SHAPE_K) if num_experts == 0 else (num_experts, SHAPE_N, SHAPE_K)
+    weight_orig = generate_random_tensor(
+        weight_shape,
+        dtype=torch.bfloat16,
+        group_size=weight_scale_group_size,
+        device="cuda",
+    )
+    weight_schema = HummingWeightSchema(
+        b_dtype=b_dtype,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=weight_scale_group_size,
+        has_zero_point=False,
+    )
+    raw_tensors = HummingWeightSchema.quant_tensor(weight_orig, weight_schema, torch.bfloat16)
+    weight_ref = weight_schema.dequant_tensors(raw_tensors)
+
+    layer_w2a4 = HummingLayer(
+        shape_n=SHAPE_N,
+        shape_k=SHAPE_K,
+        num_experts=num_experts,
+        weight_config=dataclasses.replace(weight_schema),
+        input_config={"dtype": "int4", "group_size": 0},
+        torch_dtype=torch.bfloat16,
+    ).to("cuda")
+    layer_w2a8 = HummingLayer(
+        shape_n=SHAPE_N,
+        shape_k=SHAPE_K,
+        num_experts=num_experts,
+        weight_config=dataclasses.replace(weight_schema),
+        input_config={"dtype": "int8", "group_size": 0},
+        torch_dtype=torch.bfloat16,
+    ).to("cuda")
+    layer_w2a4.load_from_tensors(raw_tensors)
+    layer_w2a8.load_from_tensors(raw_tensors)
+    layer_w2a4.transform()
+    layer_w2a8.transform()
+
+    assert layer_w2a4.humming_config is not None and layer_w2a8.humming_config is not None
+    assert layer_w2a4.humming_config.use_ldmatrix_dequant is True
+    assert layer_w2a4.humming_config.use_flat_weight is True
+    assert layer_w2a8.humming_config.use_ldmatrix_dequant is True
+    assert layer_w2a8.humming_config.use_flat_weight is True
+    assert torch.equal(layer_w2a4.weight, layer_w2a8.weight)
+    assert torch.equal(layer_w2a4.weight_scale, layer_w2a8.weight_scale)
+
+    compute_config = {"gemm_type": gemm_type.value, "use_batch_invariant": True}
+    for shape_m in (16, 128):
+        torch.manual_seed(2026 + shape_m)
+        if gemm_type == GemmType.DENSE:
+            inputs = generate_random_tensor((shape_m, SHAPE_K), dtype=torch.bfloat16, device="cuda")
+            expert_layout = None
+            moe_kwargs = {}
+        else:
+            top_k = 2
+            topk_ids = generate_random_topk_ids(shape_m, num_experts, top_k, device="cuda")
+            _, expert_layout, _, _, _ = generate_moe_tensors(
+                topk_ids,
+                num_experts,
+                gemm_type=gemm_type,
+            )
+            inputs = generate_random_tensor((shape_m * top_k, SHAPE_K), dtype=torch.bfloat16, device="cuda")
+            moe_kwargs = {"expert_layout": expert_layout, "top_k": top_k}
+
+        out_w2a8_own = layer_w2a8(inputs, compute_config=compute_config, **moe_kwargs)
+        out_w2a8_shared = humming_forward(
+            layer_w2a8.humming_config,
+            inputs=inputs,
+            weight=layer_w2a4.weight,
+            weight_scale=layer_w2a4.weight_scale,
+            locks=layer_w2a8.locks,
+            compute_config=compute_config,
+            **moe_kwargs,
+        )
+        assert torch.equal(out_w2a8_shared, out_w2a8_own)
+        assert (out_w2a8_shared.float() - out_w2a8_own.float()).abs().max().item() == 0.0
+
+        out_w2a4_own = layer_w2a4(inputs, compute_config=compute_config, **moe_kwargs)
+        out_w2a4_shared = humming_forward(
+            layer_w2a4.humming_config,
+            inputs=inputs,
+            weight=layer_w2a8.weight,
+            weight_scale=layer_w2a8.weight_scale,
+            locks=layer_w2a4.locks,
+            compute_config=compute_config,
+            **moe_kwargs,
+        )
+        assert torch.equal(out_w2a4_shared, out_w2a4_own)
+
+        inputs_ref = _dequant_int8_inputs(layer_w2a8.humming_config, inputs)
+        if gemm_type == GemmType.DENSE:
+            expected_w2a8 = (inputs_ref @ weight_ref.T).to(torch.bfloat16)
+        else:
+            assert expert_layout is not None
+            expected_w2a8 = torch.empty_like(out_w2a8_shared)
+            for expert_id in range(num_experts):
+                start = int(expert_layout[expert_id].item())
+                end = int(expert_layout[expert_id + 1].item())
+                if start < end:
+                    expected_w2a8[start:end] = (inputs_ref[start:end] @ weight_ref[expert_id].T).to(
+                        torch.bfloat16
+                    )
+        torch.testing.assert_close(out_w2a8_shared, expected_w2a8, rtol=0.01, atol=0.05)
