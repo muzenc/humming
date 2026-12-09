@@ -26,8 +26,9 @@ class Sm80Heuristics(DeviceHeuristics):
         gemm_type: GemmType,
         shape_k: int,
     ):
+        is_sm8x_int_mma = 80 <= cls.sm_version < 90 and a_dtype.is_integer_type
         has_raw_weight = a_dtype.num_bits == b_dtype.num_bits
-        if a_dtype.num_bits == 16 or group_size == 0 and has_raw_weight:
+        if a_dtype.num_bits == 16 or (group_size == 0 and has_raw_weight and not is_sm8x_int_mma):
             if use_f16_accum:
                 return {
                     "block_shape": (128, 256, 1024 // a_dtype.num_bits),
@@ -39,6 +40,27 @@ class Sm80Heuristics(DeviceHeuristics):
                     "warp_shape": (64, 64, 1024 // a_dtype.num_bits),
                 }
         elif group_size == 0:
+            if is_sm8x_int_mma:
+                if gemm_type == GemmType.DENSE:
+                    if has_raw_weight:
+                        return {
+                            "block_shape": (128, 256, 512 // a_dtype.num_bits),
+                            "warp_shape": (64, 64, 512 // a_dtype.num_bits),
+                        }
+                    return {
+                        "block_shape": (128, 128, 1024 // a_dtype.num_bits),
+                        "warp_shape": (64, 32, 1024 // a_dtype.num_bits),
+                    }
+                if a_dtype.num_bits == 4 and shape_k <= 1024:
+                    return {
+                        "block_shape": (64, 128, 128),
+                        "warp_shape": (64, 32, 128),
+                        "num_ctas_per_sm": 2,
+                    }
+                return {
+                    "block_shape": (64, 256, 1024 // a_dtype.num_bits),
+                    "warp_shape": (64, 32, 1024 // a_dtype.num_bits),
+                }
             return {
                 "block_shape": (128, 256, 1024 // a_dtype.num_bits),
                 "warp_shape": (128, 32, 1024 // a_dtype.num_bits),
@@ -177,6 +199,14 @@ class Sm86Heuristics(DeviceHeuristics):
         gemm_type: GemmType,
         shape_k: int,
     ):
+        is_sm8x = 80 <= cls.sm_version < 90
+        is_sm8x_a4_group = (
+            is_sm8x
+            and group_size > 0
+            and a_dtype == dtypes.int4
+            and (gemm_type != GemmType.DENSE or b_dtype.num_bits != 3)
+        )
+        is_sm8x_w8a8_group = is_sm8x and group_size > 0 and a_dtype == dtypes.int8 and b_dtype == dtypes.int8
         if a_dtype.num_bits == 16 and use_f16_accum:
             num_stages = 3 if b_dtype.num_bits < 8 else 2
             return {
@@ -208,6 +238,32 @@ class Sm86Heuristics(DeviceHeuristics):
             return {
                 "block_shape": (128, 256, 1024 // a_dtype.num_bits),
                 "warp_shape": (128, 32, 1024 // a_dtype.num_bits),
+                "num_stages": 2,
+            }
+        elif is_sm8x_a4_group:
+            if gemm_type == GemmType.DENSE and b_dtype.num_bits == 4:
+                return {
+                    "block_shape": (128, 128, 128),
+                    "warp_shape": (64, 32, 128),
+                    "num_stages": 2,
+                }
+            return {
+                "block_shape": (64, 128, 128),
+                "warp_shape": (64, 32, 128),
+                "num_ctas_per_sm": 2,
+                "num_stages": 2,
+            }
+        elif is_sm8x_w8a8_group and (gemm_type == GemmType.DENSE or group_size <= 64):
+            if gemm_type == GemmType.DENSE:
+                return {
+                    "block_shape": (128, 128, 64),
+                    "warp_shape": (64, 32, 64),
+                    "num_stages": 2,
+                }
+            return {
+                "block_shape": (64, 128, 64),
+                "warp_shape": (64, 32, 64),
+                "num_ctas_per_sm": 2,
                 "num_stages": 2,
             }
         else:

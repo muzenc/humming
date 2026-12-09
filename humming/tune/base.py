@@ -69,6 +69,7 @@ class DeviceHeuristics:
         compute_bound_min_shape_m = _estimate_compute_bound_threshold(layer_config, use_f16_accum)
         is_a16 = layer_config.a_dtype.num_bits == 16
         is_moe_a16 = gemm_type != GemmType.DENSE and is_a16
+        is_sm8x_int_mma = 80 <= cls.sm_version < 90 and layer_config.a_dtype.is_integer_type
 
         # 1. base config
         group_size = layer_config.input_scale_group_size or layer_config.weight_scale_group_size
@@ -103,16 +104,21 @@ class DeviceHeuristics:
                 if shape_m / layer_config.num_experts / moe_block_size < 0.9:
                     break
 
-            new_shape_m = int(shape_m / layer_config.num_experts / 0.9)
+            tokens_per_expert = shape_m / layer_config.num_experts
+            new_shape_m = int(tokens_per_expert / 0.9)
             new_shape_m = max(new_shape_m, 1)
-            if block_shape_m == 128:
+            use_48_row_tile = new_shape_m >= 64 and new_shape_m < 96
+            if is_sm8x_int_mma:
+                use_48_row_tile = tokens_per_expert > 64 and new_shape_m < 96
+            keep_compact_moe_m = is_sm8x_int_mma and tokens_per_expert <= 64
+            if block_shape_m == 128 and not keep_compact_moe_m:
                 if round_up(new_shape_m, 96) < round_up(new_shape_m, 64):
                     block_shape_m = 96
                 elif round_up(new_shape_m, 128) < round_up(new_shape_m, 64) * 1.05:
                     block_shape_m = 128
                 else:
                     block_shape_m = moe_block_size
-            elif new_shape_m >= 64 and new_shape_m < 96:
+            elif use_48_row_tile:
                 block_shape_m = 48
             else:
                 block_shape_m = moe_block_size
@@ -179,12 +185,43 @@ class DeviceHeuristics:
             else:
                 break
 
-        if block_shape_n < 256 and warp_shape_k == 1024 // layer_config.a_dtype.num_bits:
+        is_sm80_dense_int_g0 = (
+            cls.sm_version == 80 and is_sm8x_int_mma and gemm_type == GemmType.DENSE and group_size == 0
+        )
+        can_split_dense_raw_tile = (
+            is_sm80_dense_int_g0 and block_shape_m == 128 and block_shape_n == 256 and warp_shape_n == 64
+        )
+        if can_split_dense_raw_tile and num_blocks_m * num_blocks_n < 2 * num_sms:
+            block_shape_n = 128
+            warp_shape_n = 32
+            num_blocks_n *= 2
+            if layer_config.shape_k % (block_shape_k * 2) == 0:
+                block_shape_k *= 2
+                warp_shape_k *= 2
+
+        is_sm86_or_sm89 = cls.sm_version in (86, 89)
+        has_int_group_scale = is_sm8x_int_mma and group_size > 0 and not layer_config.use_fused_e8m0_scale
+        is_mem_bound_small_m = block_shape_m <= 16 and shape_m < compute_bound_min_shape_m
+        if has_int_group_scale and not (is_sm86_or_sm89 and is_mem_bound_small_m):
+            min_group_k = min(group_size, 1024 // layer_config.a_dtype.num_bits)
+        else:
+            min_group_k = 0
+        keep_dense_wide_k = is_sm80_dense_int_g0 and block_shape_m == 128 and block_shape_n == 128
+        can_halve_k = (
+            block_shape_n < 256
+            and warp_shape_k == 1024 // layer_config.a_dtype.num_bits
+            and not keep_dense_wide_k
+        )
+        if can_halve_k and block_shape_k // 2 >= min_group_k:
             block_shape_k = block_shape_k // 2
             warp_shape_k = warp_shape_k // 2
 
         has_wide_k_tile = warp_shape_k * layer_config.a_dtype.num_bits >= 1024
-        if 80 <= cls.sm_version < 90 and layer_config.use_ldmatrix_dequant and has_wide_k_tile:
+        needs_sm8x_warp_m_clamp = is_sm8x_int_mma and (
+            (layer_config.use_ldmatrix_dequant and has_wide_k_tile)
+            or (not is_sm86_or_sm89 and (has_wide_k_tile or warp_shape_m > 64))
+        )
+        if needs_sm8x_warp_m_clamp:
             num_warps_m = block_shape_m // warp_shape_m
             warp_shape_m = min(warp_shape_m, 64)
             block_shape_m = num_warps_m * warp_shape_m
@@ -207,6 +244,8 @@ class DeviceHeuristics:
 
             while num_warps < 8:
                 if layer_config.shape_k % (block_shape_k * 2) != 0:
+                    break
+                if has_int_group_scale and block_shape_k * 2 > 2048 // layer_config.a_dtype.num_bits:
                     break
                 block_shape_new = (block_shape_m, block_shape_n, block_shape_k * 2)
                 smem_size = estimate_smem_size_layer(
@@ -234,7 +273,10 @@ class DeviceHeuristics:
         if shape_m < compute_bound_min_shape_m:
             b_block_bits = block_shape_n * block_shape_k * layer_config.b_dtype.num_bits
             b_load_iters = b_block_bits / 128 / (num_warps * 32 / num_ctas_per_sm)
-            if warp_shape_k % (1024 // layer_config.a_dtype.num_bits) == 0 and b_load_iters >= 4:
+            can_halve_mem_k = (
+                warp_shape_k % (1024 // layer_config.a_dtype.num_bits) == 0 and b_load_iters >= 4
+            )
+            if can_halve_mem_k and block_shape_k // 2 >= min_group_k:
                 warp_shape_k = warp_shape_k // 2
                 block_shape_k = block_shape_k // 2
 
@@ -286,6 +328,36 @@ class DeviceHeuristics:
                 has_long_a16_k = layer_config.a_dtype.num_bits == 16 and layer_config.shape_k > 4096
                 use_dense_output_grid = gemm_type == GemmType.DENSE and cls.sm_version >= 120
                 use_dense_output_grid &= not has_long_a16_k and num_blocks_n * num_blocks_m >= min_grid_blocks
+
+        if is_sm8x_int_mma:
+            block_shape = (block_shape_m, block_shape_n, block_shape_k)
+            warp_shape = (warp_shape_m, warp_shape_n, warp_shape_k)
+            mma_accum_bits = 16 if use_f16_accum else 32
+            while num_stages > 2:
+                smem_size = estimate_smem_size_layer(
+                    layer_config,
+                    block_shape,
+                    gemm_type,
+                    num_stages,
+                    warp_shape=warp_shape,
+                    mma_accum_bits=mma_accum_bits,
+                    output_chunk_rows=output_chunk_rows,
+                )
+                if smem_size * num_ctas_per_sm <= cls.max_smem_size:
+                    break
+                num_stages -= 1
+            if num_ctas_per_sm > 1:
+                smem_size = estimate_smem_size_layer(
+                    layer_config,
+                    block_shape,
+                    gemm_type,
+                    num_stages,
+                    warp_shape=warp_shape,
+                    mma_accum_bits=mma_accum_bits,
+                    output_chunk_rows=output_chunk_rows,
+                )
+                if smem_size * num_ctas_per_sm > cls.max_smem_size:
+                    num_ctas_per_sm = 1
 
         for num_stages_new in range(num_stages + 1, max_num_stages + 1):
             block_shape = (block_shape_m, block_shape_n, block_shape_k)
@@ -374,6 +446,13 @@ class DeviceHeuristics:
             has_many_full_waves = gemm_type == GemmType.DENSE and num_waves >= 8 and wave_utilization >= 0.98
             if has_full_wave or has_many_full_waves:
                 use_stream_k = False
+        elif is_sm80_dense_int_g0 and use_stream_k and block_shape_m == 128 and block_shape_n == 128:
+            blocks_per_wave = num_sms * num_ctas_per_sm
+            num_output_tiles = num_blocks_m * num_blocks_n
+            num_waves = math.ceil(num_output_tiles / blocks_per_wave)
+            wave_utilization = num_output_tiles / (num_waves * blocks_per_wave)
+            if num_waves >= 4 and wave_utilization >= 0.92:
+                use_stream_k = False
 
         has_small_dense_tile = gemm_type == GemmType.DENSE and block_shape_m * block_shape_n < 16384
         has_long_wide_weights = layer_config.shape_k > 4096 and layer_config.b_dtype.num_bits >= 7
@@ -390,6 +469,17 @@ class DeviceHeuristics:
             # A fifth stage needs enough K work to amortize its startup and
             # Scheduler's coarser stage-aligned Stream-K slices.
             num_stages = min(num_stages, max(4, layer_config.shape_k // block_shape_k // 2))
+        has_heavy_short_k_group_int = (
+            is_sm8x_int_mma
+            and not use_stream_k
+            and group_size > 0
+            and block_shape_m >= 48
+            and (layer_config.a_dtype.num_bits >= 8 or layer_config.b_dtype.num_bits >= 4)
+        )
+        if has_heavy_short_k_group_int:
+            k_iters = layer_config.shape_k // block_shape_k
+            if k_iters <= 6:
+                num_stages = min(num_stages, 3)
         if use_batch_invariant:
             assert not use_stream_k
             assert block_shape_k == warp_shape_k
