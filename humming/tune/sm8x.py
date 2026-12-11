@@ -4,11 +4,80 @@ from humming import dtypes
 from humming.config import GemmType, LayerConfig
 from humming.device import current_device
 from humming.tune.base import DeviceHeuristics
+from humming.tune.candidate import DeviceProfile, TuningDecision, TuningProblem
+from humming.tune.sm8x_policies import finalize_sm8x_int_config, select_sm8x_int_schedule
 from humming.utils.math import ceil_div
 from humming.utils.smem import estimate_smem_size_layer
 
 
-class Sm80Heuristics(DeviceHeuristics):
+class _Sm8xIntHeuristics(DeviceHeuristics):
+    """Shared SM8x integer MMA routing into declarative sm8x_policies."""
+
+    @classmethod
+    def _uses_sm8x_int_policy(cls, layer_config: LayerConfig) -> bool:
+        return (
+            80 <= cls.sm_version < 90
+            and layer_config.a_dtype.is_integer_type
+            and not layer_config.use_fused_e8m0_scale
+        )
+
+    @classmethod
+    def get_device_profile(cls, *, include_grid_size: bool = True) -> DeviceProfile:
+        num_sms = current_device.sm_count if include_grid_size else None
+        return DeviceProfile(f"sm{cls.sm_version}", cls.sm_version, num_sms, cls.max_smem_size)
+
+    @classmethod
+    def _make_problem(
+        cls,
+        layer_config: LayerConfig,
+        shape_m: int,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
+        gemm_type: GemmType = GemmType.DENSE,
+        *,
+        include_grid_size: bool = True,
+        use_m_major_input_scale: bool = False,
+    ) -> TuningProblem:
+        device = cls.get_device_profile(include_grid_size=include_grid_size)
+        return TuningProblem(
+            layer_config=layer_config,
+            shape_m=shape_m,
+            gemm_type=gemm_type,
+            device=device,
+            use_f16_accum=use_f16_accum,
+            use_batch_invariant=use_batch_invariant,
+            use_m_major_input_scale=use_m_major_input_scale,
+            expert_probability_cv=cls.expert_probability_cv,
+        )
+
+    @classmethod
+    def _get_candidate_decision(
+        cls, layer_config: LayerConfig, shape_m: int, *args, **kwargs
+    ) -> TuningDecision:
+        if not cls._uses_sm8x_int_policy(layer_config):
+            raise ValueError("decision traces are only available for SM8x integer MMA policies")
+        return select_sm8x_int_schedule(cls._make_problem(layer_config, shape_m, *args, **kwargs))
+
+    @classmethod
+    def get_config(
+        cls,
+        layer_config: LayerConfig,
+        shape_m: int,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
+        gemm_type: GemmType = GemmType.DENSE,
+        use_m_major_input_scale: bool = False,
+    ):
+        call_args = (layer_config, shape_m, use_f16_accum, use_batch_invariant, gemm_type)
+        if cls._uses_sm8x_int_policy(layer_config):
+            decision = cls._get_candidate_decision(
+                *call_args, use_m_major_input_scale=use_m_major_input_scale
+            )
+            return finalize_sm8x_int_config(decision)
+        return super().get_config(*call_args, use_m_major_input_scale=use_m_major_input_scale)
+
+
+class Sm80Heuristics(_Sm8xIntHeuristics):
     max_smem_size: int = 163 * 1024
     sm_version: int = 80
     b16_allowed_dtypes: list[dtypes.DataType] = [dtypes.float16, dtypes.bfloat16]
@@ -70,7 +139,6 @@ class Sm80Heuristics(DeviceHeuristics):
         )
         if cls._should_use_decode_tile(layer_config, shape_m, use_f16_accum, use_batch_invariant, gemm_type):
             config = cls._get_decode_tile_config(config, layer_config, shape_m)
-
         tokens_per_expert = shape_m / (layer_config.num_experts or 1)
         block_m = config["block_shape"][0]
         config["evict_weights_first"] = tokens_per_expert <= block_m
@@ -159,7 +227,7 @@ class Sm80Heuristics(DeviceHeuristics):
         return config
 
 
-class Sm86Heuristics(DeviceHeuristics):
+class Sm86Heuristics(_Sm8xIntHeuristics):
     max_smem_size: int = 99 * 1024
     sm_version: int = 86
     b16_allowed_dtypes: list[dtypes.DataType] = [dtypes.float16, dtypes.bfloat16]
