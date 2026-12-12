@@ -98,6 +98,14 @@ class _ProblemCtx:
             or (not self.spec.is_sm86 and 0 < self.ws_gs <= 64)
             or (self.spec.is_sm86 and self.b_bits == 8 and (self.is_dense or self.ws_gs <= 64))
         )
+        self.sm80_a8_k256 = (
+            not self.spec.is_sm86
+            and self.has_gs
+            and self.a_bits == 8
+            and self.ws_gs >= 128
+            and self.b_bits < 4
+            and layer.shape_k % 256 == 0
+        )
 
     def add(
         self,
@@ -142,7 +150,7 @@ def estimate_sm8x_int_registers(
 
     base_regs = 76 if has_gs else 88
     if has_wide_k:
-        base_regs += 12 if has_gs else 6
+        base_regs += 12 if has_gs else (24 if (warp_m >= 64 and warp_n >= 64) else 6)
     if a_bits == b_bits:
         base_regs += 8
     if layer_config.use_ldmatrix_dequant:
@@ -153,13 +161,17 @@ def estimate_sm8x_int_registers(
     # s=2 -> s>=3 adds pipelined prefetch state; deeper SM80 stages add ~2 regs/stage.
     stage_regs = ((14 if has_gs else 8) + (num_stages - 3) * 2) if num_stages >= 3 else 0
 
+    is_sm80_family = not _arch_spec(layer_config.sm_version).is_sm86
     group_step_regs = 0
     if ws_gs > 0 and warp_k > ws_gs:
         groups = warp_k // ws_gs
         if a_bits == 4:
             group_step_regs = 36 * (groups - 1)
         elif ws_gs <= 32:
-            group_step_regs = 24 if groups == 2 else (52 if b_bits >= 4 else 20)
+            if groups == 2:
+                group_step_regs = 36 if is_sm80_family else 24
+            else:
+                group_step_regs = 52 if (is_sm80_family or b_bits >= 4) else 20
 
     zp_regs = 7 if layer_config.has_zero_point else 0
     in_gs_regs = 36 if layer_config.input_scale_group_size > 0 else 0
@@ -181,7 +193,8 @@ def exceeds_sm8x_register_budget(
         return True
     if a_bits == 4 and ws_gs > 0 and warp_k > ws_gs:
         return True
-    if a_bits == 8 and b_bits >= 4 and 0 < ws_gs <= 32 and warp_k >= 128:
+    is_sm80_family = not _arch_spec(layer_config.sm_version).is_sm86
+    if a_bits == 8 and (is_sm80_family or b_bits >= 4) and 0 < ws_gs <= 32 and warp_k >= 128:
         return True
     est = estimate_sm8x_int_registers(layer_config, block_shape, warp_shape, num_stages)
     return est > max_registers_per_thread
@@ -330,11 +343,10 @@ def _build_small_m(ctx: _ProblemCtx, compute_bound_m: float) -> None:
 
     # Sparse decode grids (all Dense small-M or sparse MoE such as MoE8 M=1).
     if ctx.is_dense or tiles_128 < ctx.half_wave:
-        sm80_a8_g128 = (
-            not ctx.spec.is_sm86 and ctx.has_gs and ctx.a_bits == 8 and ctx.ws_gs >= 128 and ctx.b_bits >= 4
-        )
+        sm80_a8_g128 = not ctx.spec.is_sm86 and ctx.has_gs and ctx.a_bits == 8 and ctx.ws_gs >= 128
         if sm80_a8_g128 and tiles_128 < ctx.num_sms:
-            ctx.add("sm80_small_m_a8_g128", (16, 64, 128), (16, 32, 64))
+            blk_k, wrp_k = (256, 128) if ctx.sm80_a8_k256 else (128, 64)
+            ctx.add("sm80_small_m_a8_g128", (16, 64, blk_k), (16, 32, wrp_k))
         if ctx.is_dense:
             sm86_a4_gs = ctx.has_gs and ctx.a_bits == 4 and ctx.b_bits != 3
             sm86_a8_64k = ctx.has_gs and ctx.a_bits == 8 and (0 < ctx.ws_gs <= 32 or ctx.b_bits == 8)
@@ -373,7 +385,8 @@ def _build_small_m(ctx: _ProblemCtx, compute_bound_m: float) -> None:
                 ctx.add("sm86_moe_small_m_a8_in128_c2", (16, 128, 128), (16, 32, 128), 2)
         else:
             if tiles_128 < ctx.num_sms:
-                ctx.add("sm80_moe_small_m_a8_64", (16, 64, 128 if ctx.b_bits >= 4 else 256), (16, 32, 64), 2)
+                blk_k, wrp_k = (256, 128) if ctx.sm80_a8_k256 else (128, 64)
+                ctx.add("sm80_moe_small_m_a8_64", (16, 64, blk_k), (16, 32, wrp_k), 2)
             ctx.add("sm80_moe_small_m_a8_128_c2", (16, 128, 128), (16, 32, 128), 2)
     else:
         if not ctx.spec.is_sm86 and ctx.a_bits == 4 and ctx.layer.shape_k <= 1024:
@@ -411,7 +424,7 @@ def _build_group_scale(ctx: _ProblemCtx) -> None:
             else:
                 ctx.add("sm86_w3a4_dense_64x256_k256", (bm64, 256, 256), (bm64, 32, 256))
     elif ctx.uses_a8_64k:
-        if ctx.is_dense and bm128 >= 64 and (ctx.is_heavy_g32 or (ctx.spec.is_sm86 and ctx.b_bits == 8)):
+        if ctx.spec.is_sm86 and ctx.is_dense and bm128 >= 64 and (ctx.is_heavy_g32 or ctx.b_bits == 8):
             if est128 * (n // 128) < ctx.half_wave:
                 ctx.add("a8_gs64_dense_128x64_c1", (m128, 64, 128), (wm128, 32, 64))
             ctx.add("a8_gs64_dense_128x128_c1", (m128, 128, 64), (wm128, 32, 64))
@@ -496,11 +509,23 @@ def _score_candidate(ctx: _ProblemCtx, analysis: CandidateAnalysis, family: str)
     if family == "sm8x_int_batch_invariant":
         miss_gk = int(ctx.has_gs and bk < min(group_size, ctx.wide_k))
         w = analysis.waves or 1
-        return (spill, miss_gk, under_w, w, -c.num_ctas_per_sm, -(bm * bn), bm + bn, -c.num_stages, est_regs)
+        return (
+            fb,
+            spill,
+            miss_gk,
+            under_w,
+            w,
+            -c.num_ctas_per_sm,
+            -(bm * bn),
+            bm + bn,
+            -c.num_stages,
+            est_regs,
+        )
 
     if family == "sm8x_int_small_m":
+        sm80_a8_match = (bk == 256 and c.warp_shape[2] == 128) if ctx.sm80_a8_k256 else (bk == 128)
         is_sm80_a8 = (
-            not ctx.spec.is_sm86 and ctx.has_gs and ctx.a_bits == 8 and ctx.ws_gs >= 128 and bk == 128
+            not ctx.spec.is_sm86 and ctx.has_gs and ctx.a_bits == 8 and ctx.ws_gs >= 128 and sm80_a8_match
         )
         sm80_a8 = int(not is_sm80_a8)
         wide_n = int("wide_n" not in c.candidate_id)

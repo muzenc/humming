@@ -366,8 +366,14 @@ def test_sm8x_register_budget_model():
         86, 4096, 4096, dtypes.int4, dtypes.int4, group_size=128, input_scale_group_size=128
     )
     w4a8_g32 = _int_layer_config(86, 4096, 4096, dtypes.int8, dtypes.uint4, group_size=32)
+    w2a8_g32_sm86 = _int_layer_config(86, 4096, 4096, dtypes.int8, dtypes.uint2, group_size=32)
+    w4a4_g0_sm80 = _int_layer_config(80, 4096, 4096, dtypes.int4, dtypes.int4, group_size=0)
+    w8a8_g0_sm80 = _int_layer_config(80, 4096, 4096, dtypes.int8, dtypes.int8, group_size=0)
+    w2a8_g32_sm80 = _int_layer_config(80, 4096, 4096, dtypes.int8, dtypes.uint2, group_size=32)
 
     assert not exceeds_sm8x_register_budget(w4a4_g0, (128, 256, 128), (64, 64, 128), 3)
+    assert exceeds_sm8x_register_budget(w4a4_g0_sm80, (128, 256, 256), (64, 64, 256), 3)
+    assert exceeds_sm8x_register_budget(w8a8_g0_sm80, (128, 256, 128), (64, 64, 128), 3)
     assert exceeds_sm8x_register_budget(w4a4_g128, (128, 256, 128), (64, 64, 128), 3)
     assert exceeds_sm8x_register_budget(w4a4_g128, (64, 256, 256), (64, 32, 256), 2)
     assert not exceeds_sm8x_register_budget(w4a4_g128, (128, 128, 128), (64, 32, 128), 3)
@@ -378,6 +384,10 @@ def test_sm8x_register_budget_model():
     assert not exceeds_sm8x_register_budget(w4a4_in128, (64, 128, 128), (64, 32, 128), 2)
     assert exceeds_sm8x_register_budget(w4a8_g32, (64, 256, 128), (64, 32, 128), 3)
     assert not exceeds_sm8x_register_budget(w4a8_g32, (128, 128, 64), (64, 32, 64), 3)
+    assert not exceeds_sm8x_register_budget(w2a8_g32_sm86, (64, 256, 128), (64, 32, 128), 3)
+    assert exceeds_sm8x_register_budget(w2a8_g32_sm80, (64, 256, 128), (64, 32, 128), 3)
+    assert exceeds_sm8x_register_budget(w2a8_g32_sm80, (64, 128, 64), (64, 32, 64), 5)
+    assert not exceeds_sm8x_register_budget(w2a8_g32_sm80, (48, 128, 64), (48, 32, 64), 5)
 
 
 @pytest.mark.parametrize("heuristics_cls,sm_version,sm_count,bandwidth,tops", _SM8X_INT_PROFILES)
@@ -571,6 +581,36 @@ def test_sm80_g0_short_k_and_small_m_policies():
     w4a8_g128 = _int_layer_config(80, 4096, 4096, dtypes.int8, dtypes.uint4, group_size=128)
     assert Sm80Heuristics.get_config(w4a8_g128, 1, gemm_type=GemmType.DENSE)["block_shape"] == (16, 64, 128)
 
+    for b_dt in (dtypes.uint2, dtypes.uint3):
+        dense_lowbit = _int_layer_config(80, 4096, 4096, dtypes.int8, b_dt, group_size=128)
+        dense_cfg = Sm80Heuristics.get_config(dense_lowbit, 16, gemm_type=GemmType.DENSE)
+        assert dense_cfg["block_shape"] == (16, 64, 256) and dense_cfg["warp_shape"] == (16, 32, 128)
+
+        moe_gateup = _int_layer_config(80, 1536, 2048, dtypes.int8, b_dt, group_size=128, num_experts=128)
+        moe_cfg = Sm80Heuristics.get_config(moe_gateup, 8, gemm_type=GemmType.GROUPED_CONTIGUOUS)
+        assert (moe_cfg["block_shape"], moe_cfg["warp_shape"], moe_cfg["num_ctas_per_sm"]) == (
+            (16, 64, 256),
+            (16, 32, 128),
+            2,
+        )
+
+        moe_down = _int_layer_config(80, 2048, 768, dtypes.int8, b_dt, group_size=128, num_experts=128)
+        down_cfg = Sm80Heuristics.get_config(moe_down, 8, gemm_type=GemmType.GROUPED_CONTIGUOUS)
+        assert down_cfg["block_shape"] == (16, 128, 128) and down_cfg["num_ctas_per_sm"] == 2
+
+    odd_k_w2a8 = _int_layer_config(80, 4096, 384, dtypes.int8, dtypes.uint2, group_size=128)
+    odd_k_cfg = Sm80Heuristics.get_config(odd_k_w2a8, 1, gemm_type=GemmType.DENSE)
+    assert odd_k_cfg["block_shape"] == (16, 64, 128) and odd_k_cfg["warp_shape"] == (16, 32, 64)
+
+    for b_dt in (dtypes.uint4, dtypes.int8):
+        g32_dense = _int_layer_config(80, 4096, 4096, dtypes.int8, b_dt, group_size=32)
+        g32_cfg = Sm80Heuristics.get_config(g32_dense, 1024, gemm_type=GemmType.DENSE)
+        assert (g32_cfg["block_shape"], g32_cfg["num_stages"], g32_cfg["num_ctas_per_sm"]) == (
+            (64, 128, 64),
+            5,
+            2,
+        )
+
 
 def test_sm8x_batch_invariant_policies(monkeypatch):
     # SM86: A8 g128 retains BK=WK=128 on K=4096 and falls back to 64 on K=1088.
@@ -617,6 +657,14 @@ def test_sm8x_batch_invariant_policies(monkeypatch):
     )
     assert sm80_bi["block_shape"][2] == sm80_bi["warp_shape"][2] == 128
     assert not sm80_bi["use_stream_k"]
+
+    sm80_bi_g32 = h80.get_config(
+        _int_layer_config(80, 4096, 4096, dtypes.int8, dtypes.uint4, group_size=32),
+        1024,
+        use_batch_invariant=True,
+        gemm_type=GemmType.DENSE,
+    )
+    assert sm80_bi_g32["block_shape"] == (64, 128, 64) and not sm80_bi_g32["use_stream_k"]
 
 
 def test_sm8x_zero_point_and_dual_group_policies(monkeypatch):
