@@ -2,9 +2,10 @@ import math
 
 from humming import dtypes
 from humming.config import GemmType, LayerConfig
+from humming.config.mma import prefer_fast_group_promotion
 from humming.device import current_device
 from humming.tune.base import DeviceHeuristics
-from humming.utils.math import ceil_div
+from humming.utils.math import ceil_div, round_up
 from humming.utils.smem import estimate_smem_size_layer
 
 
@@ -71,12 +72,77 @@ class Sm80Heuristics(DeviceHeuristics):
         if cls._should_use_decode_tile(layer_config, shape_m, use_f16_accum, use_batch_invariant, gemm_type):
             config = cls._get_decode_tile_config(config, layer_config, shape_m)
 
+        if config["use_stream_k"] and layer_config.is_group_weight_scale:
+            cls._fit_grouped_output_grid(config, layer_config, shape_m, gemm_type)
+
         tokens_per_expert = shape_m / (layer_config.num_experts or 1)
         block_m = config["block_shape"][0]
         config["evict_weights_first"] = tokens_per_expert <= block_m
         if gemm_type != GemmType.DENSE:
             config["evict_weights_first"] = tokens_per_expert <= block_m * 0.5 <= 8
         return config
+
+    @classmethod
+    def _fit_grouped_output_grid(
+        cls, config: dict, layer_config: LayerConfig, shape_m: int, gemm_type: GemmType
+    ) -> None:
+        # A static K loop avoids a Stream-K reduction and variable-length
+        # slices in the group scale promotion loop.
+        if layer_config.is_group_input_scale:
+            return
+        block_m, block_n, block_k = config["block_shape"]
+        if block_m < 64 or block_n < 128 or not prefer_fast_group_promotion(layer_config):
+            return
+
+        # Only the last wave normally needs a split. Keep Stream-K if the
+        # grid already has several full waves or expert padding can add a wave.
+        shape_n = layer_config.shape_n - layer_config.pad_shape_n
+        blocks_m = ceil_div(shape_m, block_m)
+        blocks_n = ceil_div(shape_n, block_n)
+        extra_m = max(0, layer_config.num_experts - 1)
+        num_sms = current_device.sm_count
+        wave = num_sms * config["num_ctas_per_sm"]
+        full_waves, tail = divmod(blocks_m * blocks_n, wave)
+        if full_waves >= 3 or tail + extra_m * blocks_n > wave:
+            return
+
+        # Match Scheduler's small-tail merge and scale alignment. A slice
+        # spanning six pipelines already amortizes most of the refill cost.
+        if full_waves and tail and tail * 10 <= wave:
+            tail += wave
+        k_iters = ceil_div(layer_config.shape_k - layer_config.pad_shape_k, block_k)
+        alignment = max(1, layer_config.weight_scale_group_size // block_k)
+        slice_iters = round_up(ceil_div(tail * k_iters, wave), alignment)
+        if slice_iters >= 6 * config["num_stages"]:
+            return
+
+        # Two unrolled tail iterations can spill with the wide accumulator.
+        # Halve both N tiles to keep four warps and fit a third CTA per SM.
+        num_stages = 3
+        for tile_n, ctas in ((block_n, 2), (block_n // 2, 3)):
+            if tile_n == block_n and k_iters % num_stages > 1:
+                continue
+            blocks_n = ceil_div(shape_n, tile_n)
+            # Count partially filled expert tiles against the wave budget.
+            max_tiles = (blocks_m + extra_m) * blocks_n
+            slots = round_up(max_tiles, num_sms * ctas)
+            if blocks_m * blocks_n < max(wave, 0.75 * slots):
+                continue
+
+            block = (block_m, tile_n, block_k)
+            warp = (block_m, tile_n // 4, block_k)
+            smem = estimate_smem_size_layer(layer_config, block, gemm_type, num_stages, warp_shape=warp)
+            if smem * ctas > cls.max_smem_size:
+                continue
+            config.update(
+                block_shape=block,
+                warp_shape=warp,
+                num_stages=num_stages,
+                num_ctas_per_sm=ctas,
+                use_stream_k=False,
+                num_sms=min(num_sms, ceil_div(max_tiles, ctas)),
+            )
+            return
 
     @classmethod
     def _should_use_decode_tile(

@@ -100,15 +100,13 @@ def _without_evict_hint(config):
     return {name: value for name, value in config.items() if name != "evict_weights_first"}
 
 
-def _assert_legal_on_a100(layer_config, shape_m, config):
+def _assert_legal_on_a100(layer_config, shape_m, config, gemm_type=GemmType.DENSE):
     device = DeviceProfile(
         name="A100", sm_version=80, num_sms=108, max_smem_size=Sm80Heuristics.max_smem_size
     )
-    problem = TuningProblem(
-        layer_config=layer_config, shape_m=shape_m, gemm_type=GemmType.DENSE, device=device
-    )
+    problem = TuningProblem(layer_config=layer_config, shape_m=shape_m, gemm_type=gemm_type, device=device)
     schedule_fields = ("block_shape", "warp_shape", "use_stream_k", "num_stages", "num_ctas_per_sm")
-    candidate = ScheduleCandidate.from_config("decode", {name: config[name] for name in schedule_fields})
+    candidate = ScheduleCandidate.from_config("heuristic", {name: config[name] for name in schedule_fields})
     analysis = analyze_candidate(problem, candidate)
     assert analysis.legal, analysis.rejection_reasons
 
@@ -234,3 +232,47 @@ def test_sm8x_dense_evicts_weights_when_one_m_block(
 
     assert config["evict_weights_first"] == should_evict
     assert (shape_m <= config["block_shape"][0]) == should_evict
+
+
+@pytest.mark.usefixtures("_mock_a100_device")
+@pytest.mark.parametrize("a_dtype,group", [(dtypes.int4, 64), (dtypes.int8, 32), (dtypes.int8, 128)])
+@pytest.mark.parametrize(
+    "m_tiles,k_tiles,num_experts,expected_n",
+    [
+        (18, 48, 0, 128),  # two full waves
+        (18, 50, 0, 64),  # two unrolled tail iterations
+        (6, 36, 0, 64),  # too few blocks for the wider tile
+        (3, 48, 0, None),  # neither width covers enough SMs
+        (7, 30, 0, None),  # too few resident warps with the wider tile
+        (14, 48, 2, 128),  # expert padding fits the same wave
+        (14, 48, 6, None),  # expert padding can start another wave
+        (16, 72, 0, None),  # long slices amortize the reduction
+        (30, 48, 0, None),  # at least three complete waves
+    ],
+)
+def test_sm8x_grouped_output_grid(monkeypatch, a_dtype, group, m_tiles, k_tiles, num_experts, expected_n):
+    monkeypatch.setattr(DeviceInfo, "sm_clock_khz", property(lambda self: 1410000))
+    mma_k = 256 // a_dtype.num_bits
+    shape_m = m_tiles * 64
+    layer = LayerConfig(
+        sm_version=80,
+        shape_n=24 * 128,
+        shape_k=k_tiles * 2 * mma_k,
+        num_experts=num_experts,
+        a_dtype=a_dtype,
+        b_dtype=dtypes.uint3,
+        c_dtype=dtypes.bfloat16,
+        weight_scale_group_size=group,
+    )
+    gemm_type = GemmType.GROUPED_CONTIGUOUS if num_experts else GemmType.DENSE
+    config = Sm80Heuristics.get_config(layer, shape_m, gemm_type=gemm_type)
+    _assert_legal_on_a100(layer, shape_m, config, gemm_type)
+    if expected_n is None:
+        assert config["use_stream_k"]
+        return
+
+    assert not config["use_stream_k"]
+    assert config["block_shape"][1] == expected_n
+    assert config["warp_shape"][1] * 4 == expected_n
+    assert config["num_stages"] == 3
+    assert config["num_ctas_per_sm"] == (2 if expected_n == 128 else 3)
