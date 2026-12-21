@@ -68,6 +68,13 @@ private:
   static constexpr uint32_t kNumBSPerGroup = kNumSubBlocksN * kNumBSPerSubBlock;
 
 public:
+  // Feed alternate MMA columns to the FP32 add and integer conversion pipelines.
+  // An INT8 dot of at most 256 terms fits in [-2^22, 2^22]. Around 1.5 * 2^23,
+  // adjacent floats are one apart, so subtracting the bias recovers the exact sum.
+  CUDA_INLINE static constexpr uint32_t partial_sum_bias(uint32_t n) {
+    return Ctx::kUseBiasedIntConversion && WarpShape::K <= 256 && n % 2 == 0 ? 0x4b400000 : 0;
+  }
+
   uint32_t as[2][kNumASPerGroup];
   uint32_t q_as[kNumASPerGroup];
   static constexpr uint32_t kNumLoadedBS = kUsePackedKLayout && kUseFusedE8m0Scale ? 2 * kNumKSlabs : kNumBSPerGroup;
@@ -438,9 +445,15 @@ public:
           part_int_regs_c0.x = 0;
           part_int_regs_c0.y = 0;
         } else {
+          const uint32_t bias = partial_sum_bias(n);
           if constexpr (std::is_same<ValTypeC, int32_t>::value) {
-            part_regs_c0.x = __int2float_rn(part_int_regs_c0.x);
-            part_regs_c0.y = __int2float_rn(part_int_regs_c0.y);
+            if (bias) {
+              part_regs_c0.x = __fsub_rn(part_regs_c0.x, __uint_as_float(bias));
+              part_regs_c0.y = __fsub_rn(part_regs_c0.y, __uint_as_float(bias));
+            } else {
+              part_regs_c0.x = __int2float_rn(part_int_regs_c0.x);
+              part_regs_c0.y = __int2float_rn(part_int_regs_c0.y);
+            }
           }
 
           float &as_val = reinterpret_cast<float *>(as[buffer_id])[m * MmaShape::M / 8 + inner_m];
@@ -469,8 +482,8 @@ public:
             part_regs_c1.y += as_val * part_regs_c0.y;
           }
 
-          part_regs_c0.x = 0;
-          part_regs_c0.y = 0;
+          part_regs_c0.x = __uint_as_float(bias);
+          part_regs_c0.y = __uint_as_float(bias);
         }
       }
     }

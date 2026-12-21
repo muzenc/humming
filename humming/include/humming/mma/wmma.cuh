@@ -42,7 +42,9 @@ public:
     uint32_t *regs_c_ptr = regs_c_as_ptr(0);
     PRAGMA_UNROLL
     for (uint32_t i = 0; i < sizeof(regs_c) / 4; i++) {
-      regs_c_ptr[i] = 0;
+      constexpr uint32_t kRegsPerMma = sizeof(CRegistersType) / sizeof(uint32_t);
+      uint32_t n = i / kRegsPerMma % (WarpShape::N / MmaShape::N);
+      regs_c_ptr[i] = i < sizeof(regs_c[0]) / 4 ? ArithClass::partial_sum_bias(n) : 0;
     };
   };
 

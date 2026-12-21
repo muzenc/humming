@@ -5,6 +5,7 @@ import torch
 
 from humming import dtypes, ops
 from humming.config import LayerConfig, WeightScale2Type, WeightScaleType
+from humming.config.mma import prefer_fast_group_promotion
 from humming.device import DeviceInfo, current_device
 from humming.schema import HummingInputSchema, HummingWeightSchema
 from humming.utils.math import round_up
@@ -131,8 +132,32 @@ def prepare_layer_config(
         is_fp_zero_point=weight_schema.is_fp_zero_point,
     )
     config = LayerConfig(**config_kwargs)
-    if config.use_fused_e8m0_scale and tensors is not None:
-        config = fit_fused_e8m0_scale_range(config, config_kwargs, tensors)
+    if tensors is None:
+        return config
+    if config.use_fused_e8m0_scale:
+        return fit_fused_e8m0_scale_range(config, config_kwargs, tensors)
+
+    integer_mma = a_dtype in (dtypes.int4, dtypes.int8) and b_dtype.is_integer_type
+    if sm_version // 10 != 8 or not integer_mma or info.is_ppu:
+        return config
+    if not config.is_group_weight_scale or config.is_group_input_scale or config.is_channel_weight_scale_2:
+        return config
+
+    # Short, direct K loops can spill with the extra integer scale registers.
+    # Follow the Stream-K threshold, but still validate existing opt-ins.
+    if not config.use_int_weight_scale:
+        if config.shape_k <= 1024 or not prefer_fast_group_promotion(config, info):
+            return config
+
+    scale = tensors.get("weight_scale")
+    if scale is None:
+        return config
+    can_encode = scale.dtype == config.param_dtype
+    use_int = (
+        can_encode and _encode_int_weight_scale(config, scale, tensors.get("weight_scale_2")) is not None
+    )
+    if use_int != config.use_int_weight_scale:
+        return LayerConfig(**config_kwargs, use_int_weight_scale=use_int)
     return config
 
 
@@ -310,6 +335,39 @@ def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor])
     return tensors
 
 
+def _encode_int_weight_scale(
+    config: LayerConfig,
+    weight_scale: torch.Tensor,
+    weight_scale_2: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    # Bound the full dot product, including the negative endpoints of signed
+    # operands. This also bounds every partial sum for any K partition.
+    max_a = 1 << (config.a_dtype.num_bits - 1)
+    max_b = 1 << (config.b_dtype.num_bits - 1)
+    if config.has_zero_point:
+        max_b = 2 * max_b - 1
+    dot_bound = config.shape_k * max_a * max_b
+    limit = min(torch.iinfo(torch.int16).max, torch.iinfo(torch.int32).max // dot_bound)
+    if not limit:
+        return None
+
+    # A power-of-two step per expert preserves the significand. Require an
+    # exact round trip for every group, including those far below the peak.
+    scales = weight_scale.float().reshape(config.num_experts or 1, -1)
+    peak = scales.abs().amax(dim=1)
+    min_step = (peak / limit).clamp_min(torch.finfo(torch.float32).tiny)
+    step = torch.where(peak == 0, 1.0, min_step.log2().ceil().exp2())
+    codes = (scales / step[:, None]).round()
+    valid = (codes.abs() <= limit) & (codes * step[:, None] == scales)
+    secondary = step
+    if weight_scale_2 is not None:
+        secondary = weight_scale_2 * step
+        valid &= (torch.isfinite(secondary) & (secondary / step == weight_scale_2))[:, None]
+    if not valid.all():
+        return None
+    return codes.view_as(weight_scale), secondary
+
+
 def process_int_weight_scale(
     config: LayerConfig,
     weight_scale: torch.Tensor,
@@ -323,6 +381,15 @@ def process_int_weight_scale(
     assert weight_scale is not None
     dtype = weight_scale.dtype
     assert dtype in [torch.float16, torch.bfloat16]
+    if config.sm_version in range(80, 90) and config.b_dtype.is_integer_type and not current_device.is_ppu:
+        encoded = _encode_int_weight_scale(config, weight_scale, weight_scale_2)
+        if encoded is None:
+            raise ValueError(
+                "Cannot encode weight scales within INT32 bounds. Set use_int_weight_scale=False"
+            )
+        codes, secondary = encoded
+        return codes.to(torch.int16).view(dtype), secondary
+
     scale_factor = weight_scale.float().abs().max() / 1024
     weight_scale = (weight_scale.float() / scale_factor).round().to(torch.int16)
     weight_scale = weight_scale.view(dtype)

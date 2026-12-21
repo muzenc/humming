@@ -9,7 +9,11 @@ from humming.config import (
     WeightScale2Type,
     WeightScaleType,
 )
-from humming.config.mma import get_default_mma_type, get_dtype_compatibility_error
+from humming.config.mma import (
+    get_default_mma_type,
+    get_dtype_compatibility_error,
+    prefer_fast_group_promotion,
+)
 from humming.device import current_device
 from humming.layer import HummingLayer
 from humming.testing import (
@@ -344,3 +348,104 @@ def test_unsplittable_group_size_raises():
     layer.load_from_unquantized(torch.randn(256, 768, device="cuda", dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="below the minimum of 16"):
         layer.transform()
+
+
+sm8x_integer_mma = pytest.mark.skipif(
+    current_device.sm_version // 10 != 8 or current_device.is_ppu, reason="SM8x integer MMA"
+)
+
+
+@sm8x_integer_mma
+@pytest.mark.parametrize("group_n", [0, 1])
+@pytest.mark.parametrize("group", [32, 64, 128])
+@pytest.mark.parametrize("outlier", [False, True])
+def test_sm8x_int_weight_scale(group_n, group, outlier):
+    layer = HummingLayer(
+        shape_n=128,
+        shape_k=4096,
+        weight_config={"dtype": "uint4", "group_size": group, "group_size_n": group_n},
+        input_config={"dtype": "int8"},
+        torch_dtype=torch.bfloat16,
+    ).cuda()
+    # The maximum positive dot times the old multiplier of 1024 exceeds INT32.
+    layer.weight.fill_(-1)  # Each offset-binary nibble represents +7.
+    scales = torch.linspace(0.5, 1.0, layer.shape_n, dtype=torch.bfloat16, device="cuda")
+    if outlier:
+        scales[-1] = 100
+    layer.weight_scale.copy_(scales[:, None])
+    layer.transform()
+    assert layer.humming_config is not None
+    expect_integer = not outlier and (group_n == 1 or prefer_fast_group_promotion(layer.humming_config))
+    assert layer.humming_config.use_int_weight_scale == expect_integer
+    assert layer.humming_config.is_tensor_weight_scale_2 == expect_integer
+
+    inputs = torch.full((64, layer.shape_k), 127, device="cuda", dtype=torch.int8)
+    output = layer(
+        inputs,
+        input_scale=torch.ones((64, 1), device="cuda"),
+        compute_config={"use_batch_invariant": True},
+    )
+    expected = (scales.float() * (127 * 7 * layer.shape_k)).bfloat16()
+    torch.testing.assert_close(output, expected.expand_as(output), atol=0, rtol=0)
+
+
+@sm8x_integer_mma
+def test_sm8x_int_scale_per_expert():
+    from humming.transform import process_int_weight_scale
+
+    config = LayerConfig(
+        shape_n=64,
+        shape_k=3072,
+        num_experts=3,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        weight_scale_group_size=64,
+        has_zero_point=True,
+        use_int_weight_scale=True,
+    )
+    scales = torch.tensor([0.0, -1.0, 1024.0], dtype=torch.bfloat16, device="cuda")
+    scales = scales[:, None, None].expand(-1, 64, 48).contiguous()
+    secondary = torch.tensor([1.0, 0.5, 2.0], device="cuda")
+    encoded, factors = process_int_weight_scale(config, scales, secondary)
+    codes = encoded.view(torch.int16).float()
+    torch.testing.assert_close(
+        codes * factors[:, None, None], scales * secondary[:, None, None], rtol=0, atol=0
+    )
+    assert codes.abs().max().item() * config.shape_k * 128 * 15 <= torch.iinfo(torch.int32).max
+
+    scales[2, 0, 0] = 1
+    with pytest.raises(ValueError, match="use_int_weight_scale=False"):
+        process_int_weight_scale(config, scales, secondary)
+
+
+@sm8x_integer_mma
+def test_sm8x_grouped_dot_extrema():
+    # A 256-element partial sum can reach 2**22. Exercise both signs and
+    # verify that the next group starts with a fresh accumulator.
+    layer = HummingLayer(
+        shape_n=128,
+        shape_k=512,
+        weight_config={"dtype": "uint8", "group_size": 256},
+        input_config={"dtype": "int8"},
+        torch_dtype=torch.bfloat16,
+    ).cuda()
+    layer.weight[::2].zero_()
+    layer.weight[1::2].fill_(-1)
+    layer.weight_scale.fill_(1)
+    layer.transform()
+    assert layer.humming_config is not None and not layer.humming_config.use_int_weight_scale
+    inputs = torch.full((16, 512), -128, device="cuda", dtype=torch.int8)
+    output = layer(
+        inputs,
+        input_scale=torch.ones((16, 1), device="cuda"),
+        tuning_config=dict(
+            block_shape=(16, 128, 256),
+            warp_shape=(16, 32, 256),
+            num_stages=2,
+            num_ctas_per_sm=1,
+            use_stream_k=False,
+        ),
+    )
+    assert (output[:, ::2] == 512 * 128 * 128).all()
+    assert (output[:, 1::2] == -512 * 128 * 127).all()

@@ -26,6 +26,7 @@ from humming.config.mma import (
     get_mxmma_scale_config,
     get_register_budget_error,
     get_warp_spec_registers,
+    prefer_fast_group_promotion,
     supports_undocumented_fp_dtypes,
     uses_undocumented_fp_operand,
 )
@@ -79,6 +80,7 @@ public:
 class TuningConfig {
 public:
 {{tuning_config}}
+  static constexpr bool kUseBiasedIntConversion = {{ 'true' if use_biased_int_conversion else 'false' }};
   static constexpr bool kUseNativeLdmatrixDequant = {{ 'true' if use_native_ldmatrix_dequant else 'false' }};
 };
 
@@ -174,6 +176,7 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         template_args.update(
             use_umma_pipeline=self.use_umma_pipeline,
             use_native_ldmatrix_dequant=self.use_native_ldmatrix_dequant,
+            use_biased_int_conversion=not self.use_int_weight_scale and prefer_fast_group_promotion(self),
             mma_op_class=self.mma_op_class.to_cpp_str(),
             mma_b_dtype=self.mma_b_dtype.to_cpp_str(),
             problem_shape=self.problem_shape,

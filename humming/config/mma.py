@@ -117,6 +117,23 @@ SF_DTYPE_MAP = {
 }
 
 
+def prefer_fast_group_promotion(layer_config, device=current_device) -> bool:
+    """Check whether SM8x integer MMA can produce over a warp of partial sums per SM clock."""
+    if layer_config.sm_version not in range(80, 90) or device.is_ppu:
+        return False
+    if layer_config.a_dtype not in (dtypes.int4, dtypes.int8) or layer_config.use_fused_e8m0_scale:
+        return False
+    if not (layer_config.input_scale_group_size or layer_config.weight_scale_group_size):
+        return False
+
+    # Each output of an MMA instruction consumes mma_k multiply-adds. At
+    # lower rates native I2F is cheaper than carrying extra live registers.
+    mma_k = 256 // layer_config.a_dtype.num_bits
+    ops_per_second = device.tensorcore_tops[str(layer_config.a_dtype)] * 1e12
+    sm_clocks = device.sm_count * device.sm_clock_khz * 1e3
+    return round(ops_per_second / (2 * mma_k * sm_clocks)) > 32
+
+
 def get_default_mma_type(layer_config):
     if layer_config.sm_version // 10 == 9 and layer_config.a_dtype != dtypes.int4:
         return MmaType.WGMMA
