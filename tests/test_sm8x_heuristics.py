@@ -106,7 +106,9 @@ def _assert_legal_on_a100(layer_config, shape_m, config, gemm_type=GemmType.DENS
     )
     problem = TuningProblem(layer_config=layer_config, shape_m=shape_m, gemm_type=gemm_type, device=device)
     schedule_fields = ("block_shape", "warp_shape", "use_stream_k", "num_stages", "num_ctas_per_sm")
-    candidate = ScheduleCandidate.from_config("heuristic", {name: config[name] for name in schedule_fields})
+    values = {name: config[name] for name in schedule_fields}
+    values["consumer_stage_unroll"] = config.get("consumer_stage_unroll")
+    candidate = ScheduleCandidate.from_config("heuristic", values)
     analysis = analyze_candidate(problem, candidate)
     assert analysis.legal, analysis.rejection_reasons
 
@@ -276,3 +278,42 @@ def test_sm8x_grouped_output_grid(monkeypatch, a_dtype, group, m_tiles, k_tiles,
     assert config["warp_shape"][1] * 4 == expected_n
     assert config["num_stages"] == 3
     assert config["num_ctas_per_sm"] == (2 if expected_n == 128 else 3)
+    expected_k = max(group, 2 * mma_k)
+    assert config["block_shape"][2] == config["warp_shape"][2] == expected_k
+    assert config.get("consumer_stage_unroll") == (2 if group > 2 * mma_k else None)
+
+
+@pytest.mark.usefixtures("_mock_a100_device")
+@pytest.mark.parametrize(
+    "m_tiles,k_tiles,group,use_int_scale,expected_k,stream_k",
+    [
+        (18, 48, 64, True, 128, False),  # two integer groups per tile
+        (18, 48, 64, False, 64, False),  # floating scales
+        (18, 48, 32, True, 64, False),  # multiple groups already share a tile
+        (18, 42, 64, True, 64, False),  # short loop
+        (18, 49, 64, True, 64, False),  # unaligned K
+        (18, 50, 64, True, 64, False),  # narrower N tile
+        (30, 48, 128, False, 128, True),  # Stream-K with enough output tiles
+        (30, 48, 64, True, 64, True),  # Stream-K already covers the group
+    ],
+)
+def test_sm8x_grouped_k_tile(monkeypatch, m_tiles, k_tiles, group, use_int_scale, expected_k, stream_k):
+    monkeypatch.setattr(DeviceInfo, "sm_clock_khz", property(lambda self: 1410000))
+    layer = LayerConfig(
+        sm_version=80,
+        shape_n=24 * 128,
+        shape_k=k_tiles * 64,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.uint2,
+        c_dtype=dtypes.bfloat16,
+        weight_scale_group_size=group,
+        use_int_weight_scale=use_int_scale,
+    )
+    shape_m = m_tiles * 64
+    config = Sm80Heuristics.get_config(layer, shape_m)
+    _assert_legal_on_a100(layer, shape_m, config)
+    assert config["block_shape"][2] == config["warp_shape"][2] == expected_k
+    assert config["use_stream_k"] == stream_k
+    if expected_k == 128:
+        assert config["num_stages"] == 2
+    assert config.get("consumer_stage_unroll") == (1 if expected_k == 128 and not stream_k else None)

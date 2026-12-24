@@ -72,8 +72,10 @@ class Sm80Heuristics(DeviceHeuristics):
         if cls._should_use_decode_tile(layer_config, shape_m, use_f16_accum, use_batch_invariant, gemm_type):
             config = cls._get_decode_tile_config(config, layer_config, shape_m)
 
-        if config["use_stream_k"] and layer_config.is_group_weight_scale:
+        grouped_weights = layer_config.is_group_weight_scale and not layer_config.is_group_input_scale
+        if config["use_stream_k"] and grouped_weights and prefer_fast_group_promotion(layer_config):
             cls._fit_grouped_output_grid(config, layer_config, shape_m, gemm_type)
+            cls._fit_grouped_k(config, layer_config, shape_m, gemm_type)
 
         tokens_per_expert = shape_m / (layer_config.num_experts or 1)
         block_m = config["block_shape"][0]
@@ -88,10 +90,8 @@ class Sm80Heuristics(DeviceHeuristics):
     ) -> None:
         # A static K loop avoids a Stream-K reduction and variable-length
         # slices in the group scale promotion loop.
-        if layer_config.is_group_input_scale:
-            return
         block_m, block_n, block_k = config["block_shape"]
-        if block_m < 64 or block_n < 128 or not prefer_fast_group_promotion(layer_config):
+        if block_m < 64 or block_n < 128:
             return
 
         # Only the last wave normally needs a split. Keep Stream-K if the
@@ -143,6 +143,49 @@ class Sm80Heuristics(DeviceHeuristics):
                 num_sms=min(num_sms, ceil_div(max_tiles, ctas)),
             )
             return
+
+    @classmethod
+    def _fit_grouped_k(
+        cls, config: dict, layer_config: LayerConfig, shape_m: int, gemm_type: GemmType
+    ) -> None:
+        # A warp applies the scale at every K tile boundary. A 128-byte
+        # INT8 row avoids scaling two halves of the same group separately.
+        block_m, block_n, block_k = config["block_shape"]
+        warp_m, warp_n, warp_k = config["warp_shape"]
+        group_k = layer_config.weight_scale_group_size
+        if layer_config.a_dtype != dtypes.int8 or group_k < block_k:
+            return
+        tile_k = 2 * block_k
+        if warp_k != block_k or layer_config.shape_k % tile_k:
+            return
+
+        ctas = config["num_ctas_per_sm"]
+        if config["use_stream_k"]:
+            # Keep short slices when the output grid needs K parallelism.
+            shape_n = layer_config.shape_n - layer_config.pad_shape_n
+            tiles = ceil_div(shape_m, block_m) * ceil_div(shape_n, block_n)
+            if group_k == block_k or block_m < 64 or tiles < 0.75 * current_device.sm_count * ctas:
+                return
+            stages = 2
+        elif group_k == block_k:
+            # Pair integer groups in wide warps to reduce loop overhead.
+            # Short loops lost throughput below eight full pipeline cycles.
+            k_iters = (layer_config.shape_k - layer_config.pad_shape_k) // tile_k
+            if not layer_config.use_int_weight_scale or warp_n < 32 or k_iters < 8 * config["num_stages"]:
+                return
+            stages = 2
+        else:
+            stages = config["num_stages"]
+
+        block = (block_m, block_n, tile_k)
+        warp = (warp_m, warp_n, tile_k)
+        smem = estimate_smem_size_layer(layer_config, block, gemm_type, stages, warp_shape=warp)
+        if smem * ctas > cls.max_smem_size:
+            return
+        # Limit the number of live operands and scales in the unrolled loop.
+        config.update(block_shape=block, warp_shape=warp, num_stages=stages)
+        if not config["use_stream_k"]:
+            config["consumer_stage_unroll"] = stages - 1
 
     @classmethod
     def _should_use_decode_tile(
