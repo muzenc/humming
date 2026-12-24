@@ -290,7 +290,8 @@ def test_sm8x_grouped_output_grid(monkeypatch, a_dtype, group, m_tiles, k_tiles,
         (18, 48, 64, True, 128, False),  # two integer groups per tile
         (18, 48, 64, False, 64, False),  # floating scales
         (18, 48, 32, True, 64, False),  # multiple groups already share a tile
-        (18, 42, 64, True, 64, False),  # short loop
+        (18, 30, 64, True, 64, False),  # too little work for two-stage pairing
+        (18, 42, 64, True, 128, False),  # one vector per lane on a full grid
         (18, 49, 64, True, 64, False),  # unaligned K
         (18, 50, 64, True, 64, False),  # narrower N tile
         (30, 48, 128, False, 128, True),  # Stream-K with enough output tiles
@@ -317,3 +318,59 @@ def test_sm8x_grouped_k_tile(monkeypatch, m_tiles, k_tiles, group, use_int_scale
     if expected_k == 128:
         assert config["num_stages"] == 2
     assert config.get("consumer_stage_unroll") == (1 if expected_k == 128 and not stream_k else None)
+
+
+@pytest.mark.usefixtures("_mock_a100_device")
+@pytest.mark.parametrize(
+    "n_tiles,k_tiles,group,experts,expected_n,expected_k,stream_k",
+    [
+        (13, 10, 128, 4, 128, 64, True),  # not enough work to widen K
+        (13, 16, 128, 4, 64, 128, False),  # two narrower tiles fit a single wave
+        (13, 16, 256, 4, 64, 256, False),  # one full group fits shared memory
+        (17, 20, 128, 0, 128, 128, True),  # sparse grid with long K slices
+        (18, 36, 256, 0, 64, 128, True),  # narrower tiles reduce group padding
+        (90, 36, 256, 0, 128, 256, True),  # long Stream-K slices
+    ],
+)
+def test_sm8x_sparse_grouped_grid(
+    monkeypatch, n_tiles, k_tiles, group, experts, expected_n, expected_k, stream_k
+):
+    monkeypatch.setattr(DeviceInfo, "sm_clock_khz", property(lambda self: 1410000))
+    layer = LayerConfig(
+        sm_version=80,
+        shape_n=n_tiles * 128,
+        num_experts=experts,
+        shape_k=k_tiles * 128,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        weight_scale_group_size=group,
+    )
+    shape_m = 7 * 64
+    gemm_type = GemmType.GROUPED_CONTIGUOUS if experts else GemmType.DENSE
+    config = Sm80Heuristics.get_config(layer, shape_m, gemm_type=gemm_type)
+    _assert_legal_on_a100(layer, shape_m, config, gemm_type)
+    assert config["block_shape"] == (64, expected_n, expected_k)
+    assert config["use_stream_k"] == stream_k
+
+
+@pytest.mark.parametrize("heuristics", [Sm86Heuristics, Sm89Heuristics])
+@pytest.mark.parametrize("a_dtype,b_dtype", [(dtypes.int4, dtypes.uint2), (dtypes.int8, dtypes.int8)])
+def test_sm8x_split_wide_grouped_tile(heuristics, a_dtype, b_dtype):
+    layer = LayerConfig(
+        sm_version=heuristics.sm_version,
+        shape_n=8 * 256,
+        shape_k=1280,
+        a_dtype=a_dtype,
+        b_dtype=b_dtype,
+        c_dtype=dtypes.bfloat16,
+        weight_scale_group_size=64,
+    )
+    config = heuristics.get_config(layer, 8 * 64)
+    block = config["block_shape"]
+    warp = config["warp_shape"]
+    assert not config["use_stream_k"]
+    assert block[1] == 4 * warp[1] == 128
+    assert config["num_ctas_per_sm"] == 2
+    size = estimate_smem_size_layer(layer, block, GemmType.DENSE, config["num_stages"], warp_shape=warp)
+    assert 2 * size <= heuristics.max_smem_size
